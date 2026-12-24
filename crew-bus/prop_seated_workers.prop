@@ -1,0 +1,17 @@
+workerDesc   =   {
+   type   =   {
+      properties   =   {
+         geom   =   {
+            nameTpl   =   "driver_static_01"
+         }
+         anim   =   {
+            isStartAnim   =   True
+            isCycleAnim   =   True
+            nameStartAnim   =   "idle"
+         }
+      }
+      __type   =   "iactor"
+   }
+   __type   =   "IactorDesc"
+}
+__type   =   "prop_base"

@@ -1,0 +1,475 @@
+#file "prop_azov_sand_sweeper.prop"
+import debug.debug_render
+import extensions.misc.colors
+import game.player.player_active_context_actions
+import game.truck.contraints_controller.prop_truck_constraint_controller
+import game.truck.grader.prop_truck_view_grader_controller
+import game.truck.grader.truck_grader_state
+import game.truck.prop_truck_view_actions_mapper
+import game.truck.rotator.prop_truck_rotator_native_controller
+import game.truck.sound.prop_truck_collision_listener
+import game.truck.stump_grinder.prop_truck_view_stump_grinder_controller
+import game.truck.truck_hints_controller
+import game.truck.truck_manager_rb
+import main.game_session.game_session
+import main.global_typemap
+import math.math
+import math.transform
+import math.vector_2d
+import math.vector_3d
+import sound.sound_emitter
+import sound.sound_game
+import ssl.async_scheduler
+import ssl.cdt_info
+import ssl.geom
+import ssl.lib.global_engine
+import ssl.lib.logging
+import ssl.lib.string
+import ssl.prop_base
+import terraforming.terraforming_system
+import trucks.prop_truck
+import ui_controllers.ui_hud_hints_widget_controller
+
+enum AzovSweeperMode
+   OFF
+   STONES
+   COLLECT
+   SWEEP
+end
+
+// Experiment for the Mod Editor. The front brush has four modes: off, stones, collect sand and sweep sand.
+// They are picked like the dozer's modes: previous / next, with the game's own row of icons.
+// The dozer modes only carry the choice here; its blade code is unhooked, so it never touches the ground.
+// Stones: the brush only pushes loose stones. The sand modes also take dumped sand from under the brush.
+// Collect: gathers it in a big row on the right. Sweep: most of it is gone, a small row stays.
+// Removing sand uses the engine's debug call. In reverse the brush lifts by itself, like the dozer's blade.
+[brand("prop_azov_sand_sweeper", ".prop")]
+native class PropAzovSandSweeper : PropBase
+   constructor = delete
+
+   // Brush of the Azov, in metres and degrees; the left end leads, so it throws to the right.
+   [editor] var brushForward : float = 5.14
+   [editor] var brushHalfLength : float = 1.35
+   [editor] var brushYaw : float = 25.0
+   [editor] var removeRadius : float = 0.5
+   [editor] var minSandHeight : float = 0.005
+   [editor] var pileSide : float = 2.3
+   [editor] var pileForward : float = 4.4
+   [editor] var pileRadius : float = 0.6
+   // How much of the taken sand lands in the row on the right.
+   [editor] var collectShare : float = 0.35
+   [editor] var sweepShare : float = 0.15
+   // Reversing faster than this (metres per second) lifts the brush; the arm needs some time to come down again.
+   [editor] var reverseSpeed : float = 0.2
+   [editor] var lowerSeconds : float = 1.2
+   // The dozer's sand sound: quiet while the brush turns, louder in sand (the dozer uses 0 to 5).
+   [editor] var brushSoundStart : GameSoundDesc
+   [editor] var brushSoundStop : GameSoundDesc
+   [editor] var soundIdle : float = 1.5
+   [editor] var soundFull : float = 5.0
+   // Touches loose stones but not the ground.
+   [editor] var brushLayer : string = "recovery_scanner"
+   // Test help: drops three piles ahead of the truck and measures the lane.
+   [editor] var testRun : bool = false
+   // Shows the measurements at the top of the screen; they are always in the log.
+   [editor] var showText : bool = false
+
+   const LOG_CATEGORY = "azov_sand_sweeper"
+   const SOUND_AMOUNT = "rtpc_grader_amount_sand"
+   const SOUND_FADE = 0.3
+   const SOUND_FULL_SAND = 0.5
+   const DOZER_HINT = "truck_hint_grader"
+   const HINT_TEXT = "Sweeper modes:\n - Off: brush up, for driving\n - Stones: throws loose stones to the right\n - Collect sand: piles sand up on the right\n - Sweep sand: clears sand, small row on the right\nThe brush lifts by itself in reverse"
+   const HIT_LINE_SECONDS = 0.5
+   const ARM = "frame_control"
+   const ARM_UP = "idle"
+   const ARM_DOWN = "enabled"
+   const STOPPED_SPEED = 0.05
+   const LAST_POINT = 6
+   const LANE_START = 7.0
+   const LANE_LAST = 36
+   const LANE_STEP = 0.5
+   const MAX_SWEPT_POINTS = 600
+   const EARLY_FRAMES = 15
+
+   [require] var geom : Geom
+   [require] var brush : PropTruckViewStumpGrinderController
+   [require] var rotators : PropTruckRotatorNativeController
+   [require] var picker : PropTruckViewGraderController
+   [require] var keys : PropTruckViewActionsMapper
+   [require] var truck : PropTruck
+   [require] var arms : PropTruckConstraintController
+   [optional] var speaker : SoundEmitter
+   [optional] var hits : PropTruckCollisionListener
+
+   var scheduler : AsyncScheduler = new AsyncScheduler()
+   var terraformingSystem : TerraformingSystem
+   var mode : AzovSweeperMode = AzovSweeperMode.OFF
+   var isHooked : bool = false
+   var isSounding : bool = false
+   var isLifted : bool = false
+   var sweepFrom : float = 0.0
+   var truckManager : TruckManagerRb
+   var hudHints : PlayerActiveContextActions
+   var sweeperHint : TemporaryHudHint
+   var nextHitLine : float = 0.0
+   var removed : float = 0.0
+   var piled : float = 0.0
+   var seconds : int = 0
+   var lanePoints : array<Vector3d> = new array<Vector3d>()
+   var laneGround : array<float> = new array<float>()
+   var sweptPoints : array<Vector3d> = new array<Vector3d>()
+   var sweptGround : array<float> = new array<float>()
+   var sweptFrame : array<int> = new array<int>()
+   var frame : int = 0
+   var nextEarly : int = 0
+   var brushOnlyChange : float = 0.0
+   var spots : array<Vector3d> = new array<Vector3d>()
+   var spotGround : array<float> = new array<float>()
+   var spotGroundNear : array<float> = new array<float>()
+
+   handler OnInitLevel()
+      terraformingSystem = $globalStorage.Get<TerraformingSystem>()
+      LogRetail(LOG_CATEGORY, "sand sweeper script ready")
+      scheduler.EachFrame(Update)
+      scheduler.Schedule(1000, 1000, Report)
+      if testRun
+         if hits != null
+            hits.OnCollision += LogHit
+         end
+         if speaker != null
+            speaker.OnSoundStart += LogSound
+         end
+      end
+   end
+
+   // Test help: what hits what, and which sounds really play.
+   func LogHit(cdt : CdtInfo, speed : float)
+      if !cdt.IsTerrain() and GetElapsedTimeFromStart() > nextHitLine
+         nextHitLine = GetElapsedTimeFromStart() + HIT_LINE_SECONDS
+         var other = cdt.GetActor()
+         LogRetail(LOG_CATEGORY, "hit by %s: %s, part %s, material %s, speed %s", cdt.GetSelfObjName(), other != null ? other.Name() : "no actor", cdt.GetObjName(), cdt.GetMaterial(), FloatToString(speed))
+      end
+   end
+
+   func LogSound(snd : GameSoundDesc)
+      LogRetail(LOG_CATEGORY, "sound %s", snd.GetName())
+   end
+
+   // Shows our own text instead of the dozer's hint, only while this truck is driven.
+   func HookHint()
+      var session = $globalStorage.Get<GameSession>()
+      truckManager = $globalStorage.Get<TruckManagerRb>()
+      hudHints = session.GetPlayerActiveContextActions()
+      sweeperHint = new TemporaryHudHint(hudHints, new HudHint("truck_hint_azov_sweeper", HINT_TEXT, HudHintType.TRUCK), session.GetTruckHintsController().lifeTime)
+      hudHints.OnUpdate += ReplaceHint
+      truckManager.OnChangeCurrent += HandleTruckChanged
+      ReplaceHint()
+   end
+
+   func ReplaceHint()
+      if truckManager.TryGetCurrent()?.owner != owner
+         return
+      end
+      for var action in hudHints.GetActions()
+         if action.uid == DOZER_HINT
+            hudHints.Remove(action)
+            sweeperHint.RemoveHint()
+            sweeperHint.AddHint()
+            LogRetail(LOG_CATEGORY, "dozer hint replaced")
+            return
+         end
+      end
+   end
+
+   func HandleTruckChanged(oldTruck : PropTruck, newTruck : PropTruck)
+      if newTruck?.owner != owner
+         sweeperHint.RemoveHint()
+      end
+   end
+
+   override Terminate()
+      brush.GetState()?.enabled.OnChanged.Clear(this)
+      picker.GetState()?.graderMode.OnChanged.Clear(this)
+      hits?.OnCollision.Clear(this)
+      speaker?.OnSoundStart.Clear(this)
+      hudHints?.OnUpdate.Clear(this)
+      truckManager?.OnChangeCurrent.Clear(this)
+      sweeperHint?.RemoveHint()
+      scheduler.CancelAll()
+      parent.Terminate()
+   end
+
+   func Hook()
+      isHooked = true
+      rotators.GetRotator("Mulcher").GetRigidBody().SetCollisionLayer(brushLayer)
+      brush.GetState().enabled.OnChanged += HandleBrushSwitched
+
+      var picked = picker.GetState()
+      picked.graderMode.OnChanged.Clear(picker)
+      // The icon row always shows collect, off, stones, sweep from left to right.
+      picked.availableModes.Clear()
+      picked.availableModes.Add(GraderModes.SAND_FLATTEN)
+      picked.availableModes.Add(GraderModes.MARCHING)
+      picked.availableModes.Add(GraderModes.MANUAL)
+      picked.availableModes.Add(GraderModes.ASPHALT_REMOVER)
+      picked.graderMode.OnChanged += HandleModePicked
+
+      SetModeKey(keys.firstAction, NamedActionTypes.GRADER_SWITCH_MODE_PREV)
+      SetModeKey(keys.secondAction, NamedActionTypes.GRADER_SWITCH_MODE_NEXT)
+      HandleModePicked(picked.graderMode.Get())
+      HookHint()
+   end
+
+   func SetModeKey(action : ActionMapping, actionType : NamedActionTypes)
+      action.actionMappingType = ActionMappingType.STATE_SWITCHER_ACTION
+      action.namedActionType = actionType
+      action.isToggleable = false
+      action.uiActionDescription = "UID_HUD_SWITCH_MODE"
+      action.altUiActionDescription = ""
+   end
+
+   func HandleModePicked(picked : GraderModes)
+      if picked == GraderModes.MANUAL
+         mode = AzovSweeperMode.STONES
+      elif picked == GraderModes.SAND_FLATTEN
+         mode = AzovSweeperMode.COLLECT
+      elif picked == GraderModes.ASPHALT_REMOVER
+         mode = AzovSweeperMode.SWEEP
+      else
+         mode = AzovSweeperMode.OFF
+      end
+      brush.GetState().enabled.Set(mode != AzovSweeperMode.OFF)
+      SetBrushSound(mode != AzovSweeperMode.OFF)
+      ShowMode()
+   end
+
+   func SetBrushSound(isOn : bool)
+      if speaker == null or brushSoundStart == null or brushSoundStop == null or isOn == isSounding
+         return
+      end
+      isSounding = isOn
+      SetSoundAmount(0.0)
+      speaker.Play(isOn ? brushSoundStart : brushSoundStop)
+      LogRetail(LOG_CATEGORY, "brush sound %s", isOn ? "on" : "off")
+   end
+
+   func SetSoundAmount(sand : float)
+      if isSounding
+         speaker.SetSoundParameter(SOUND_AMOUNT, soundIdle + (soundFull - soundIdle) * MinFloat(sand / SOUND_FULL_SAND, 1.0), SOUND_FADE)
+      end
+   end
+
+   // The game stops the brush by itself when it hits something solid or the engine is off.
+   func HandleBrushSwitched(isOn : bool)
+      if !isOn and mode != AzovSweeperMode.OFF
+         picker.GetState().graderMode.Set(GraderModes.MARCHING)
+      end
+   end
+
+   func ModeName() : string
+      if mode == AzovSweeperMode.STONES
+         return "Sweeper: STONES"
+      elif mode == AzovSweeperMode.COLLECT
+         return "Sweeper: COLLECT SAND"
+      elif mode == AzovSweeperMode.SWEEP
+         return "Sweeper: SWEEP SAND"
+      end
+      return "Sweeper: OFF"
+   end
+
+   func ShowMode()
+      keys.uiModeName = ModeName()
+      keys.UpdateActionMapping()
+      LogRetail(LOG_CATEGORY, "mode %s", ModeName())
+   end
+
+   func GroundPoint(trf : Transform3d, side : float, ahead : float) : Vector3d
+      var pos = trf.GetPosition()
+      pos.Add(V3Scale(trf.GetForward(), ahead))
+      pos.Add(V3Scale(trf.GetLeft(), -side))
+      return pos
+   end
+
+   func Update()
+      if brush.GetState() == null or picker.GetState() == null
+         return
+      end
+      if !isHooked
+         Hook()
+      end
+      if testRun
+         frame = frame + 1
+         MeasureBrushOnly()
+         if seconds == 8
+            CleanSpots()
+            PileNextToSpots()
+         end
+      end
+      LiftInReverse()
+      if (mode == AzovSweeperMode.COLLECT or mode == AzovSweeperMode.SWEEP) and brush.GetState().enabled.Get()
+         if isLifted or GetElapsedTimeFromStart() < sweepFrom
+            SetSoundAmount(0.0)
+         else
+            SweepSand()
+         end
+      end
+   end
+
+   // Only the arm moves; the mode stays picked and the brush keeps turning.
+   func LiftInReverse()
+      if mode == AzovSweeperMode.OFF or !brush.GetState().enabled.Get()
+         isLifted = false
+         return
+      end
+      var speed = truck.GetForwardLinearVelocity()
+      if !isLifted and speed < -reverseSpeed
+         isLifted = true
+         arms.GetState().Set(ARM, ARM_UP)
+         LogRetail(LOG_CATEGORY, "reverse: brush up")
+      elif isLifted and speed > -STOPPED_SPEED
+         isLifted = false
+         sweepFrom = GetElapsedTimeFromStart() + lowerSeconds
+         arms.GetState().Set(ARM, ARM_DOWN)
+         LogRetail(LOG_CATEGORY, "reverse over: brush down")
+      end
+   end
+
+   [debug]
+   func SweepSand()
+      var trf = geom.GetTransform()
+      var sum : float = 0.0
+      for var i = 0 to LAST_POINT
+         var along = -brushHalfLength + 2.0 * brushHalfLength * (float)i / (float)LAST_POINT
+         var pos = GroundPoint(trf, along * Cos(brushYaw), brushForward - along * Sin(brushYaw))
+         var height = terraformingSystem.GetSandHeightAt(pos)
+         if height > minSandHeight
+            sum = sum + height
+            if testRun and sweptPoints.Count() < MAX_SWEPT_POINTS
+               sweptPoints.Add(pos)
+               sweptGround.Add(terraformingSystem.GetHeightWithoutSandAt(pos))
+               sweptFrame.Add(frame)
+            end
+            terraformingSystem.DbgRemoveSand(V2Create(pos.x, pos.z), removeRadius)
+         end
+      end
+      SetSoundAmount(sum)
+      if sum > 0.0
+         var share = mode == AzovSweeperMode.SWEEP ? sweepShare : collectShare
+         var pile = GroundPoint(trf, pileSide, pileForward)
+         terraformingSystem.SpawnSandAt(V2Create(pile.x, pile.z), sum * share, pileRadius, 0.0, 0.0, false)
+         removed = removed + sum
+         piled = piled + sum * share
+      end
+   end
+
+   // Ground change right after the brush, before the front wheels get there.
+   func MeasureBrushOnly()
+      for var i = nextEarly to sweptPoints.Count() - 1
+         if frame - sweptFrame[i] < EARLY_FRAMES
+            return
+         end
+         brushOnlyChange = MaxFloat(brushOnlyChange, AbsFloat(terraformingSystem.GetHeightWithoutSandAt(sweptPoints[i]) - sweptGround[i]))
+         nextEarly = i + 1
+      end
+   end
+
+   // Spots no wheel touches: asphalt, dirt, natural sand; the second three get a pile that is taken away.
+   func StartSpots()
+      var trf = geom.GetTransform()
+      AddSpot(trf, 10.0, 4.5, true)
+      AddSpot(trf, 17.0, 4.5, true)
+      AddSpot(trf, 23.0, 4.5, true)
+      AddSpot(trf, 17.0, 7.5, false)
+      AddSpot(trf, 23.0, 7.5, false)
+   end
+
+   func AddSpot(trf : Transform3d, ahead : float, side : float, hasPile : bool)
+      var pos = GroundPoint(trf, side, ahead)
+      spots.Add(pos)
+      spotGround.Add(terraformingSystem.GetHeightWithoutSandAt(pos))
+      for var k = 0 to LAST_POINT
+         var near = pos.Clone()
+         near.Add(V3Create(0.2 * (float)k - 0.6, 0.0, 0.3))
+         spotGroundNear.Add(terraformingSystem.GetHeightWithoutSandAt(near))
+      end
+      LogRetail(LOG_CATEGORY, "spot material %s", terraformingSystem.GetMaterial(pos))
+      if hasPile
+         terraformingSystem.SpawnSandAt(V2Create(pos.x, pos.z), 0.3, 1.0, 0.0, 0.0, false)
+      end
+   end
+
+   [debug]
+   func CleanSpots()
+      for var pos in spots
+         terraformingSystem.DbgRemoveSand(V2Create(pos.x, pos.z), removeRadius)
+      end
+   end
+
+   func PileNextToSpots()
+      for var pos in spots
+         terraformingSystem.SpawnSandAt(V2Create(pos.x + pileSide, pos.z), 0.005, pileRadius, 0.0, 0.0, false)
+      end
+   end
+
+   func ReportSpots()
+      for var i = 0 to spots.Count() - 1
+         var worst : float = 0.0
+         for var k = 0 to LAST_POINT
+            var near = spots[i].Clone()
+            near.Add(V3Create(0.2 * (float)k - 0.6, 0.0, 0.3))
+            worst = MaxFloat(worst, AbsFloat(terraformingSystem.GetHeightWithoutSandAt(near) - spotGroundNear[i * (LAST_POINT + 1) + k]))
+         end
+         LogRetail(LOG_CATEGORY, "second %d spot %d worst ground change around it %s", seconds, i, FloatToString(worst))
+         LogRetail(LOG_CATEGORY, "second %d spot %d sand %s ground change %s", seconds, i, FloatToString(terraformingSystem.GetSandHeightAt(spots[i])), FloatToString(terraformingSystem.GetHeightWithoutSandAt(spots[i]) - spotGround[i]))
+      end
+   end
+
+   func StartTest()
+      var trf = geom.GetTransform()
+      for var i = 0 to LANE_LAST
+         var pos = GroundPoint(trf, 0.0, LANE_START + LANE_STEP * (float)i)
+         lanePoints.Add(pos)
+         laneGround.Add(terraformingSystem.GetHeightWithoutSandAt(pos))
+         LogRetail(LOG_CATEGORY, "lane %s m at %s %s material %s", FloatToString(LANE_START + LANE_STEP * (float)i), FloatToString(pos.x), FloatToString(pos.z), terraformingSystem.GetMaterial(pos))
+      end
+      DropPile(trf, 10.0)
+      DropPile(trf, 16.0)
+      DropPile(trf, 22.0)
+   end
+
+   func DropPile(trf : Transform3d, ahead : float)
+      var pos = GroundPoint(trf, 0.0, ahead)
+      terraformingSystem.SpawnSandAt(V2Create(pos.x, pos.z), 0.3, 2.5, 0.0, 0.0, false)
+   end
+
+   func Report()
+      seconds = seconds + 1
+      if testRun and seconds == 4
+         StartTest()
+         StartSpots()
+      end
+      if testRun and (seconds == 7 or seconds == 9 or seconds == 11)
+         ReportSpots()
+      end
+      var maxSand : float = 0.0
+      var maxGround : float = 0.0
+      for var i = 0 to lanePoints.Count() - 1
+         maxSand = MaxFloat(maxSand, terraformingSystem.GetSandHeightAt(lanePoints[i]))
+         maxGround = MaxFloat(maxGround, AbsFloat(terraformingSystem.GetHeightWithoutSandAt(lanePoints[i]) - laneGround[i]))
+      end
+      var sweptSand : float = 0.0
+      var sweptChange : float = 0.0
+      for var i = 0 to sweptPoints.Count() - 1
+         sweptSand = MaxFloat(sweptSand, terraformingSystem.GetSandHeightAt(sweptPoints[i]))
+         sweptChange = MaxFloat(sweptChange, AbsFloat(terraformingSystem.GetHeightWithoutSandAt(sweptPoints[i]) - sweptGround[i]))
+      end
+      LogRetail(LOG_CATEGORY, "swept points %d, sand left %s m, ground change %s m, by brush only %s m", sweptPoints.Count(), FloatToString(sweptSand), FloatToString(sweptChange), FloatToString(brushOnlyChange))
+      LogRetail(LOG_CATEGORY, "sand put in the row so far %s", FloatToString(piled))
+      var text = StringFormat("%s | removed %s | deepest sand in lane %s m | ground change by brush %s m", ModeName(), FloatToString(removed), FloatToString(maxSand), FloatToString(brushOnlyChange))
+      if showText
+         DbgText2D().Text(text).Name("azov sand sweeper").Time(1.1)
+      end
+      LogRetail(LOG_CATEGORY, "%s", text)
+   end
+end

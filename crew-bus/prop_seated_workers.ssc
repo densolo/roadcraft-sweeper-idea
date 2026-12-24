@@ -1,0 +1,98 @@
+#file "prop_seated_workers.prop"
+import game.saves.player_profile
+import main.game_session.game_session
+import main.global_typemap
+import math.transform
+import math.vector_3d
+import ssl.async_scheduler
+import ssl.classes.ssl_desc
+import ssl.geom
+import ssl.iactor
+import ssl.lib.logging
+import ssl.lib.tracker
+import ssl.prop_base
+
+// Seats copies of the game's driver figure in rows inside a vehicle, all facing forward. For videos made in the Mod Editor.
+// Made for the bus; also works in a truck's cargo bed. Metres from the middle of the vehicle: x left, y up, z forward.
+[brand("prop_seated_workers", ".prop")]
+native class PropSeatedWorkers : PropBase
+   constructor = delete
+
+   const LOG_CATEGORY = "seated_workers"
+
+   [editor] var workerDesc : IactorDesc
+   [editor] var rows : int = 4
+   [editor] var seatsPerRow : int = 3
+   [editor] var seatStep : float = 0.75
+   [editor] var rowStep : float = 1.2
+   [editor] var firstRowZ : float = 1.0
+   [editor] var seatHeight : float = 1.6
+   // Extra gap in the middle of every row, and how many seats to leave empty at the start (the first row's right side is a bus's door).
+   [editor] var aisle : float = 0.0
+   [editor] var skipSeats : int = 0
+   // The figure's right arm reaches far out. Above 0: only one worker per bench on the right side, this far from the middle, so the arm stays inside.
+   [editor] var rightSingleX : float = 0.0
+   // Test maps in the Mod Editor start with no Service Tokens: give at least this many, so the bus can recall vehicles. 0 = leave them alone.
+   [editor] var recallTokens : int = 0
+   // They sit down one after another, so they do not all move in step.
+   [editor] var delay : int = 370
+
+   [require] var geom : Geom
+
+   var scheduler : AsyncScheduler = new AsyncScheduler()
+   var workers : array<Iactor> = new array<Iactor>()
+   var nextSeat : int = 0
+
+   handler OnInitLevel()
+      scheduler.Schedule(delay, delay, SeatNext)
+   end
+
+   func SeatNext()
+      if recallTokens > 0
+         GiveTokens()
+      end
+      var i = nextSeat + skipSeats
+      nextSeat = nextSeat + 1
+      if i >= rows * seatsPerRow
+         return
+      end
+      var row = i / seatsPerRow
+      var seat = i - row * seatsPerRow
+      var x = (seat - (seatsPerRow - 1) * 0.5) * seatStep
+      if x < 0.0 and rightSingleX > 0.0
+         if seat > 0
+            return
+         end
+         x = -rightSingleX
+      elif x > 0.0
+         x = x + aisle * 0.5
+      else
+         x = x - aisle * 0.5
+      end
+      var place = new Transform3d()
+      place.Translate(V3Create(x, seatHeight, firstRowZ - row * rowStep))
+      var follow = TrackerCreate(owner)
+      follow.SetOffset(place)
+      var worker = workerDesc.Create(geom.GetTransform())
+      worker.Get<Geom>().SetFollowTracker(follow)
+      workers.Add(worker)
+      LogRetail(LOG_CATEGORY, "worker %d seated in row %d", workers.Count(), row + 1)
+   end
+
+   func GiveTokens()
+      var profile = GetGlobalStorage().Get<PlayerProfile>()
+      var level = GetGlobalStorage().Get<GameSession>().GetCurrentLevelName()
+      var have = profile.GetRecoveryCoinsForLevel(level)
+      if have >= 0 and have < recallTokens
+         profile.SetRecoveryCoins(recallTokens, level)
+         LogRetail(LOG_CATEGORY, "%d recall tokens on %s", recallTokens, level)
+      end
+      recallTokens = 0
+   end
+
+   handler OnTerm()
+      for var i = 0 to workers.Count() - 1
+         workers[i]?.Terminate()
+      end
+   end
+end
