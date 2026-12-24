@@ -89,7 +89,7 @@ The released [Azov Road Sweeper](https://saber.games/games/roadcraft/mods/azov-r
 
 ## About
 
-Free fan-made project, not affiliated with Saber Interactive. RoadCraft and its game code belong to their owners; no game files are included.
+This is my own fan project, not an official RoadCraft update. RoadCraft and its game code belong to their owners; no game files are included.
 Made with help from Claude (AI).
 
 ## Use of the scripts
