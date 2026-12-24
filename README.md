@@ -11,7 +11,7 @@ The scripts are examples to show how the idea plays. They are not meant as finis
 
 ## Why
 
-RoadCraft is about repairing roads, but no vehicle cleans them. Stones and leftover sand stay on finished asphalt.
+RoadCraft is about building roads, but no vehicle cleans them. Stones and leftover sand stay on finished asphalt.
 Mods can already push stones away with a brush. Clearing sand needs a script, and scripts can't be packed into a mod.
 So this part needs support from the game.
 
