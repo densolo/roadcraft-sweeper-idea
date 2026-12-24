@@ -5,7 +5,7 @@ Example scripts for two vehicle ideas, tested in the RoadCraft Mod Editor:
 1. **Road sweeper** with a front brush that clears loose stones and dumped sand.
 2. **PAZ crew bus**, just for fun: a bus full of workers that can also recall other vehicles.
 
-Video: *link follows*
+Video: https://www.youtube.com/watch?v=xxy2LvDKIyQ
 
 The scripts are examples to show how the idea plays. They are not meant as finished game code.
 
