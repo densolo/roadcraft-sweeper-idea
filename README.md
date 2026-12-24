@@ -1,5 +1,7 @@
 # Idea for RoadCraft: a road sweeper for stones and sand
 
+![Road sweeper on the test map, with sand piles and the crew bus behind it](media/sweeper_and_bus.webp)
+
 Example scripts for two vehicle ideas, tested in the RoadCraft Mod Editor:
 
 1. **Road sweeper** with a front brush that clears loose stones and dumped sand.
