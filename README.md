@@ -14,9 +14,18 @@ The scripts are examples to show how the idea plays. They are not meant as finis
 
 ## Why
 
-RoadCraft is about building roads, but no vehicle cleans them. Stones and leftover sand stay on finished asphalt.
-Mods can already push stones away with a brush. Clearing sand needs a script, and scripts can't be packed into a mod.
-So this part needs support from the game.
+Working with sand is one of the most satisfying things in RoadCraft. You dump it, spread it, flatten it, and a rough track slowly turns into a road. It is hard to stop at "good enough".
+
+But sand only goes one way. Once it is on the ground, you can push it around, but you can't pick it up again or clean it off. Leftover piles and stones stay on finished asphalt.
+
+These two vehicles close the loop:
+
+- The **sand loader** scoops up leftover sand, carries it and loads it into a dump truck, so it can be used again.
+- The **sweeper** clears the last sand and stones, so the road looks finished.
+
+Dump, spread, scoop, reload, sweep: more to do with the sand that is already there, and a clean road at the end.
+
+Mods can already push stones away with a brush. Moving sand like this needs scripts, and scripts can't be packed into a mod. So this part needs support from the game.
 
 ## Sand sweeper
 
