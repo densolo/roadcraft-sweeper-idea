@@ -14,12 +14,14 @@ links:
 - res://ssl/game/truck/grader/truck_grader_state.ssl.resource
 - res://ssl/game/truck/player_input_truck_controller.ssc.resource
 - res://ssl/game/truck/prop_load_volume_controller.ssc.resource
+- res://ssl/game/truck/prop_truck_view_actions_mapper.ssc.resource
 - res://ssl/game/truck/truck_manager_rb.ssl.resource
 - res://ssl/input/input_screen_priority_enum.ssl.resource
 - res://ssl/main/game_session/game_session.ssc.resource
 - res://ssl/main/global_typemap.ssl.resource
 - res://ssl/math/math.ssl.resource
 - res://ssl/math/obb.ssl.resource
+- res://ssl/math/random_generator.ssl.resource
 - res://ssl/math/transform.ssl.resource
 - res://ssl/math/vector_2d.ssl.resource
 - res://ssl/math/vector_3d.ssl.resource

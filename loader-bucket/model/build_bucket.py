@@ -13,8 +13,8 @@ INSIDE = [(-1.19, 1.28), (-1.035, .55), (-1.01, .40), (-.94, .27), (-.83, .18), 
 FRONT = [(.56, .56), (.38, .76), (.10, .96), (-.22, 1.12), (-.56, 1.24), (-.90, 1.32), (-1.17, 1.36)]      # curved open edge of the side plates
 bpy.ops.wm.read_factory_settings(use_empty=True)
 S = bpy.context.scene; S.unit_settings.system, S.unit_settings.scale_length = 'METRIC', 1
-FORWARD = .15                            # everything but the joints sits this much further out, or the arm ends stick through the back wall
-at = lambda x, p: Vector((x, -p[1] - (FORWARD if p[1] > .05 else 0), p[0]))
+FORWARD = .15                            # everything sits this much further out; the script moves the whole bucket (mountUp, mountBack)
+at = lambda x, p: Vector((x, -p[1] - FORWARD, p[0]))
 V = lambda p: Vector(p)
 mats = {n: bpy.data.materials.new(n) for n in ('shell_paint', 'shell_steel', 'shell_worn')}
 mats['shell_paint'].diffuse_color, mats['shell_steel'].diffuse_color, mats['shell_worn'].diffuse_color = (.62, .45, .05, 1), (.13, .12, .11, 1), (.40, .30, .08, 1)
@@ -90,11 +90,10 @@ slab(top - lean * .06, top + lean * .24, 1.05, .72, .03); slab(top + lean * .23,
 prism([(.585, .43), (.625, .46), (.60, .52), (.56, .49)], -W, W, 0, .004)                                 # stiff top edge
 for x in (-1.25, -.80, .80, 1.25): prism([(.20, .15), (.56, .395), (.52, .33), (.24, .10)], x - .012, x + .012, 0, .003)      # gussets behind the leaning top
 band([(-.42, .092), (-.34, .092), (-.30, .096)], .02, -W, W, 0)                                           # weld seam across the back
-for x in (-.62, -.42, .42, .62):                                                                          # lugs for the lift arms
-    prism([(.16, .15), (-.60, .10), (-.72, .10), (-.66, -.02), (-.20, -.10), (.04, -.10), (.12, -.02)], x - .02, x + .02, 0, .004)
-for s in (1, -1): disc((-.04, -.02), .055, *sorted((s * .38, s * .66)), 1)
-for x in (-.10, .10): prism([(.30, .185), (.12, .135), (-.30, .10), (-.10, -.06), (.24, -.12), (.36, -.04)], x - .02, x + .02, 0, .004)    # lug for the tilt cylinder
-disc((.24, -.03), .05, -.14, .14, 1)
+BACK = -.46                               # mounting frame: reaches back to the dozer's plate, round the game's tilt cylinders
+for x in (-.62, -.42, .42, .62): prism([(.26, .15), (-.60, .09), (-.66, .05), (-.52, BACK), (.10, BACK), (.24, -.10)], x - .02, x + .02, 0, .004)
+for u in (-.50, .0): prism([(u, BACK - .02), (u + .10, BACK - .02), (u + .10, BACK + .03), (u, BACK + .03)], -.68, .68, 0, .005)      # two cross bars
+for s in (1, -1): disc((-.05, -.18), .055, *sorted((s * .38, s * .66)), 1)
 bmesh.ops.dissolve_degenerate(bm, dist=1e-4, edges=bm.edges[:]); bmesh.ops.triangulate(bm, faces=bm.faces[:])
 bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.calc_area() < 1e-8], context='FACES')
 me = bpy.data.meshes.new('l34_bucket_shell'); bm.to_mesh(me); bm.free()

@@ -5,12 +5,14 @@ import game.truck.grader.prop_truck_view_grader_controller
 import game.truck.grader.truck_grader_state
 import game.truck.player_input_truck_controller
 import game.truck.prop_load_volume_controller
+import game.truck.prop_truck_view_actions_mapper
 import game.truck.truck_manager_rb
 import input.input_screen_priority_enum
 import main.game_session.game_session
 import main.global_typemap
 import math.math
 import math.obb
+import math.random_generator
 import math.transform
 import math.vector_2d
 import math.vector_3d
@@ -63,10 +65,12 @@ end
 // The game stops the bucket joint at -90; this script lets it go on to dumpLowest, or the raised bucket could not be emptied.
 // Into a truck: when the load space of a dump truck is under the edge, the sand goes into the truck instead of onto the ground. No button is needed.
 // When the truck is full it stops and the rest stays in the bucket.
-// Buttons: the game's free action slots 3 and 4 (keys 3 and 4) rotate the bucket up and down while held.
-// On a controller D-pad up and down do it, but only while the lift control (L1) or blade control (R1) is on: otherwise D-pad up is the game's "recover vehicle".
+// Buttons: the game's free action slots 3 and 4 (keys 3 and 4) rotate the bucket while held: 3 down (tip), 4 up; isRotateSwapped = false is the other way round.
+// On a controller D-pad up (tip) and down (roll back) do it, but only while the lift control (L1) or blade control (R1) is on: otherwise D-pad up is the game's "recover vehicle".
 // The sideways tilt is locked.
-// The sand in the bucket is a second model (build_sand.py) with one part for every twelfth of a full load; one part is shown at a time.
+// The sand in the bucket is a second model (build_sand.py): only its surface. ShowSand() turns and stretches it every frame. It is never steeper than sandSlope,
+// so when the bucket tips, the sand slides along the floor to the edge. While it slides, loose lumps run down it and fall over the edge (ShowLumps).
+// (The truck beds' own effect for this, load_volume_particles_sand_spawn, takes EmitParticle() from a script but draws nothing: tried on 2026-12-25.)
 // Tilt of the bucket = 48 + dump - arm, in degrees. The arm goes from 0 (down) to -70 (up), dump from -90 to 0.
 // The load is measured: sand on the ground before minus after, so no sand appears or vanishes.
 [brand("prop_l34_sand_bucket", ".prop")]
@@ -78,9 +82,17 @@ native class PropL34SandBucket : PropBase
    [editor] var shellDesc : IactorDesc
    [editor] var sandDesc : IactorDesc
    [editor] var fallDesc : IactorDesc
+   // Handfuls of loose lumps on the sand while it slides, and their size.
+   [editor] var lumpCount : int = 32
+   [editor] var lumpSize : float = 0.7
    // Cutting edge of the shell, measured from the blade's own bone: up and forward. The same as EDGE plus FORWARD in build_bucket.py.
    [editor] var edgeUp : float = -1.22
    [editor] var edgeAhead : float = 1.57
+   // Where the bucket hangs on the dozer's mounting plate: metres up along the plate and back towards it.
+   // Further back than this the game's tilt cylinders stick through the bucket's back.
+   // With 0.35 up its edge is as low as the game's own blade.
+   [editor] var mountUp : float = 0.35
+   [editor] var mountBack : float = -0.02
    // The edge may go this far into the ground; then the arm is held up.
    [editor] var maxDepth : float = 0.05
    [editor] var halfWidth : float = 1.5
@@ -102,6 +114,12 @@ native class PropL34SandBucket : PropBase
    // Degrees per second while a rotate button is held; the game's own speed for this joint is 28.6.
    [editor] var rotateSpeed : float = 28.6
    [editor] var dumpLowest : float = -150.0
+   // True: D-pad up and key 3 tip the bucket down, like pushing a lever forward. False: they turn it up.
+   [editor] var isRotateSwapped : bool = true
+   // Height of the heap on a full load, in metres. The real amount would be 0.2.
+   [editor] var maxHeap : float = 0.22
+   // Sand slides when it lies steeper than this, in degrees. The same as in hold_table.py.
+   [editor] var sandSlope : float = 33.0
    [editor] var minSandHeight : float = 0.01
    // Touches loose stones but not the ground, so the bucket can pass through sand.
    [editor] var bucketLayer : string = "recovery_scanner"
@@ -110,6 +128,8 @@ native class PropL34SandBucket : PropBase
    [editor] var testTruck : bool = false
    // A low pile (0.5 m) instead of a high one, to see the pushing.
    [editor] var testLowPile : bool = false
+   // Only to look at the sand: fills the raised bucket and tips it, again and again.
+   [editor] var testLook : bool = false
 
    const LOG_CATEGORY = "l34_bucket"
    const BUCKET_BODY = "BoneDump_cdt"
@@ -118,13 +138,20 @@ native class PropL34SandBucket : PropBase
    const SIDE_TILT = "dump_tilt"
    const FALL_SFX = "part_gpu_sand_pour"
    const FALLS = 3
+   // The same as SHEETS and STEP in build_sand.py.
+   const SHEETS = 48
+   const SHEET_STEP = 0.04
    // Places in the game's list of action buttons, counted from 0.
    const BUTTON_UP = 2
    const BUTTON_DOWN = 3
    // Places in the list of the older crane controls: D-pad up and down (keys 8 and 9).
    const DPAD_UP = 7
    const DPAD_DOWN = 8
-   const LEVELS = 12
+   // Angle of the bucket's open side to its floor, seen from the side, and how much of a full load lies below that straight line. The rest is the heap on it.
+   const BRIM = 58.25
+   const BELOW_BRIM = 0.789
+   // Side view of a full load in square metres.
+   const SIDE_AREA = 1.213
    const ROWS = 5
    // Seconds in which the bucket has to start going up after its edge was in the sand.
    const CONTACT_TIME = 0.7
@@ -145,6 +172,7 @@ native class PropL34SandBucket : PropBase
    [require] var geom : Geom
    [require] var phys : PropPhysSystem
    [require] var picker : PropTruckViewGraderController
+   [require] var mapper : PropTruckViewActionsMapper
    [require] var blade : PropTerraformingBucket
 
    var scheduler : AsyncScheduler = new AsyncScheduler()
@@ -171,7 +199,19 @@ native class PropL34SandBucket : PropBase
    var shellGap : float = 0.0
    var sand : Iactor
    var shownLoad : float = 0.0
-   var shownLevel : int = 0
+   var isSandShown : bool = false
+   // The sheet of sand that is shown, and the names of all.
+   var sheet : int = 0
+   var sheetNames : array<string> = new array<string>()
+   // Side view of the floor and the back, from the edge to the top: up and forward from the blade's bone. The same as UNDER in hold_table.py, moved 0.15 m forward.
+   var sideUp : array<float> = new array<float>()
+   var sideAhead : array<float> = new array<float>()
+   // Angle of the sand's surface to the bucket floor, and the two ends of the surface found by CutSide().
+   var slope : float = 33.0
+   var frontUp : float = 0.0
+   var frontAhead : float = 0.0
+   var backUp : float = 0.0
+   var backAhead : float = 0.0
 
    var lift : float = 0.0
    var isGoingUp : bool = false
@@ -192,6 +232,13 @@ native class PropL34SandBucket : PropBase
    var falls : array<Iactor> = new array<Iactor>()
    var fallUntil : float = -1.0
    var isFalling : bool = false
+   var lumps : array<Iactor> = new array<Iactor>()
+   var lumpPlaces : array<Vector3d> = new array<Vector3d>()      // x = to the left, y = way down the sand from 0 to 1, z = size now
+   var lumpSpeeds : array<Vector3d> = new array<Vector3d>()      // y = speed on the sand; while falling the whole speed
+   var lumpFalls : array<Vector3d> = new array<Vector3d>()       // where a falling handful is; null = on the sand
+   var heap : float = 0.0
+   var lastSlope : float = 33.0
+   var random : RandomGenerator = new RandomGenerator()
 
    // Sand taken at the edge that still has to be put in front of it.
    var pushed : float = 0.0
@@ -250,6 +297,9 @@ native class PropL34SandBucket : PropBase
       dpad?.Terminate()
       shell?.Terminate()
       sand?.Terminate()
+      for var lump in lumps
+         lump.Terminate()
+      end
       for var fall in falls
          fall.Terminate()
       end
@@ -264,9 +314,31 @@ native class PropL34SandBucket : PropBase
          fall.Get<Sfx>().StopAllSfxes()
          falls.Add(fall)
       end
-      for var i = 1 to LEVELS
-         sand.Get<Geom>().HideObj(LevelName(i))
+      for var i = 0 to lumpCount - 1
+         var lump = sandDesc.Create(body.transform)
+         lump.Get<Geom>().HideGeomObjAll()
+         lump.Get<Geom>().ShowObj("lumps_" + IntToString(1 + i % 4))
+         lump.Get<Geom>().SetScale(0.001)
+         lumps.Add(lump)
+         lumpPlaces.Add(V3Create(0.0, 2.0, 0.0))
+         lumpSpeeds.Add(V3Zero())
+         lumpFalls.Add(null)
       end
+      sand.Get<Geom>().HideGeomObjAll()
+      for var i = 1 to SHEETS
+         sheetNames.Add((i < 10 ? "sand_0" : "sand_") + IntToString(i))
+      end
+      AddSide(-1.20, 1.52)
+      AddSide(-1.175, 1.40)
+      AddSide(-1.022, 0.70)
+      AddSide(-0.995, 0.56)
+      AddSide(-0.93, 0.435)
+      AddSide(-0.822, 0.345)
+      AddSide(-0.68, 0.295)
+      AddSide(-0.50, 0.285)
+      AddSide(0.115, 0.325)
+      AddSide(0.29, 0.385)
+      AddSide(0.44, 0.505)
       LogRetail(LOG_CATEGORY, "shell attached")
    end
 
@@ -286,6 +358,56 @@ native class PropL34SandBucket : PropBase
       isFalling = wanted
    end
 
+   // While the sand slides, handfuls of lumps run down it, drop over the edge and start again further up. When it rests, they shrink away.
+   func ShowLumps()
+      var isSliding = isSandShown and (isPouring or lastSlope - slope > 4.0 * delta)
+      lastSlope = slope
+      var out = body.transform.TransformVector(V3Create(0.0, Cos(slope), Sin(slope)))
+      var down = body.transform.TransformVector(V3Create(0.0, -Sin(slope), Cos(slope)))
+      var length = SqrtFloat((frontUp - backUp) * (frontUp - backUp) + (frontAhead - backAhead) * (frontAhead - backAhead))
+      for var i = 0 to lumps.Count() - 1
+         var place = lumpPlaces[i]
+         var speed = lumpSpeeds[i]
+         var model = lumps[i].Get<Geom>()
+         if lumpFalls[i] != null
+            speed.y = speed.y - 9.8 * delta
+            lumpFalls[i] = V3Add(lumpFalls[i], V3Scale(speed, delta))
+            place.z = place.z - 1.6 * delta
+            if place.z <= 0.0
+               lumpFalls[i] = null
+               place.y = 2.0
+            else
+               model.GetSceneTransform().SetTransform(Transform3dCreatePosDirUp(lumpFalls[i], down, out))
+            end
+         else
+            place.z = ClampFloat(place.z + (isSliding ? 6.0 : -3.0) * delta, 0.0, 1.0)
+            place.y = place.y + speed.y * delta / MaxFloat(length, 0.3)
+            if place.y >= 2.0 or place.z <= 0.0
+               place.y = 2.0
+               place.z = 0.0
+               if isSliding
+                  lumpPlaces[i] = V3Create(2.6 * RandomShare() - 1.3, 0.85 * RandomShare(), 0.001)
+                  lumpSpeeds[i] = V3Create(0.0, 0.5 + 0.9 * RandomShare(), 0.0)
+               end
+            elif place.y >= 1.0
+               lumpFalls[i] = Seat(place.x, frontUp, frontAhead)
+               lumpSpeeds[i] = V3Scale(down, speed.y)
+            else
+               var way = place.y
+               var mound = heap * Pow(4.0 * way * (1.0 - way), 0.75) * (0.35 + 0.65 * Cos(place.x * 44.3))
+               var pos = Seat(place.x, backUp + (frontUp - backUp) * way, backAhead + (frontAhead - backAhead) * way)
+               pos.Add(V3Scale(out, mound - 0.012))
+               model.GetSceneTransform().SetTransform(Transform3dCreatePosDirUp(pos, down, out))
+            end
+         end
+         model.SetScale(MaxFloat(lumpPlaces[i].z * lumpSize, 0.001))
+      end
+   end
+
+   func RandomShare() : float
+      return (float)random.NextInt(0, 1000) * 0.001
+   end
+
    // Cubic metres that stay in the bucket at its present angle. The angle is the real one, so a slope under the wheels counts as well.
    func HeldNow() : float
       var place = (pitch + 40.0) / 10.0
@@ -300,32 +422,143 @@ native class PropL34SandBucket : PropBase
    // Every frame, because the physics puts the blade back. The blade is part of the dozer's body model and cannot be hidden by name.
    // Shrinking alone leaves it at about half size, so it is also moved far below the ground.
    func FollowBlade()
-      shell.Get<Geom>().GetSceneTransform().SetTransform(body.transform)
+      shell.Get<Geom>().GetSceneTransform().SetTransform(Transform3dCreatePosDirUp(Seat(0.0, 0.0, 0.0), body.transform.GetForward(), body.transform.TransformVector(V3Create(0.0, 1.0, 0.0))))
       var away = Transform3dCreate(V3Add(body.transform.GetPosition(), V3Create(0.0, -30.0, 0.0)))
       away.SetScale(V3Create(0.001, 0.001, 0.001))
       geom.SetObjTransform(BUCKET_BODY, away, false)
       ShowSand()
    end
 
-   func LevelName(level : int) : string
-      return StringFormat("bucket_sand_%d", level)
+   // A point of the bucket (left, up, forward) in the world.
+   func Seat(left : float, up : float, ahead : float) : Vector3d
+      return body.transform.TransformPoint(V3Create(left, up + mountUp, ahead - mountBack))
+   end
+
+   // The sideways tilt is locked, so its slider is taken off the screen. The game shows it again at every change of the blade mode.
+   func HideTiltControl()
+      for var control in mapper.axisControls
+         if control.actionData.actionType == AxisControlTypes.GRADER_BLADES_ANGLE and control.isActive
+            mapper.SetActiveAxisAction(AxisControlTypes.GRADER_BLADES_ANGLE, false)
+            LogRetail(LOG_CATEGORY, "tilt slider hidden")
+            return
+         end
+      end
+   end
+
+   func AddSide(up : float, ahead : float)
+      sideUp.Add(up)
+      sideAhead.Add(ahead)
+   end
+
+   // The surface lies at this angle to the bucket floor and this far up. Returns the area of sand below it and remembers where it meets the floor and the back.
+   func CutSide(angle : float, height : float) : float
+      var c = Cos(angle)
+      var s = Sin(angle)
+      var area = 0.0
+      var isStarted = false
+      var last = 0.0
+      for var i = 0 to sideUp.Count() - 1
+         var over = sideUp[i] * c + sideAhead[i] * s - height
+         if i > 0 and over * last < 0.0
+            var k = last / (last - over)
+            area = area + AddCorner(sideUp[i - 1] + (sideUp[i] - sideUp[i - 1]) * k, sideAhead[i - 1] + (sideAhead[i] - sideAhead[i - 1]) * k, !isStarted)
+            isStarted = true
+         end
+         if over <= 0.0001
+            area = area + AddCorner(sideUp[i], sideAhead[i], !isStarted)
+            isStarted = true
+         end
+         last = over
+      end
+      if !isStarted
+         return 0.0
+      end
+      return AbsFloat(area + backUp * frontAhead - frontUp * backAhead) * 0.5
+   end
+
+   func AddCorner(up : float, ahead : float, isFirst : bool) : float
+      var part = 0.0
+      if isFirst
+         frontUp = up
+         frontAhead = ahead
+      else
+         part = backUp * ahead - up * backAhead
+      end
+      backUp = up
+      backAhead = ahead
+      return part
+   end
+
+   // How far up the surface can be before it reaches the edge or the top of the back.
+   func Brim(angle : float) : float
+      var last = sideUp.Count() - 1
+      return MinFloat(sideUp[0] * Cos(angle) + sideAhead[0] * Sin(angle), sideUp[last] * Cos(angle) + sideAhead[last] * Sin(angle))
+   end
+
+   // 0 = none. The texture of all sheets has its real size, so sand that pours out cuts it off at the edge.
+   func ShowSheet(number : int)
+      if number == sheet
+         return
+      end
+      var model = sand.Get<Geom>()
+      if sheet > 0
+         model.HideObj(sheetNames[sheet - 1])
+      end
+      if number > 0
+         model.ShowObj(sheetNames[number - 1])
+      end
+      sheet = number
    end
 
    func ShowSand()
       var step = 2.5 * delta
       shownLoad = shownLoad + ClampFloat(load - shownLoad, -step, step)
-      var level = shownLoad < 0.03 ? 0 : (int)ClampFloat(shownLoad / capacity * (float)LEVELS + 0.5, 1.0, (float)LEVELS)
       var model = sand.Get<Geom>()
-      if level != shownLevel
-         if shownLevel > 0
-            model.HideObj(LevelName(shownLevel))
-         end
-         if level > 0
-            model.ShowObj(LevelName(level))
-         end
-         shownLevel = level
+      var wanted = shownLoad >= 0.03
+      isSandShown = wanted
+      if !wanted
+         ShowSheet(0)
+         slope = ClampFloat(pitch + sandSlope, 5.0, BRIM)
+         return
       end
-      model.GetSceneTransform().SetTransform(body.transform)
+      // The sand stays as it lies until it is steeper than its natural slope, to the front or to the back.
+      slope = ClampFloat(ClampFloat(slope, pitch - sandSlope, pitch + sandSlope), 5.0, 85.0)
+      var area = SIDE_AREA * MinFloat(shownLoad / capacity, 1.0)
+      var below = MinFloat(area, SIDE_AREA * BELOW_BRIM * 0.99)
+      // More sand than fits under this slope: while it is still sliding out, the surface is steeper.
+      if CutSide(slope, Brim(slope)) < below
+         var bad = slope
+         slope = BRIM
+         for var i = 1 to 10
+            var middle = (bad + slope) * 0.5
+            if CutSide(middle, Brim(middle)) < below
+               bad = middle
+            else
+               slope = middle
+            end
+         end
+      end
+      var low = -2.0
+      var high = Brim(slope)
+      for var i = 1 to 13
+         var middle = (low + high) * 0.5
+         if CutSide(slope, middle) < below
+            low = middle
+         else
+            high = middle
+         end
+      end
+      var reached = CutSide(slope, high)
+      var back = Seat(0.0, backUp, backAhead)
+      var along = V3Subtract(Seat(0.0, frontUp, frontAhead), back)
+      var length = MaxFloat(along.Length(), 0.05)
+      // A round mound in a full bucket, lower the more pours out, flat from half full.
+      var roundness = ClampFloat(2.0 * shownLoad / capacity - 1.0, 0.0, 1.0)
+      heap = 0.01 + roundness * ClampFloat(1.5 * (area - reached) / length, MinFloat(0.12 * length, 0.18), maxHeap)
+      var number = ClampInt((int)(length / SHEET_STEP + 0.5), 1, SHEETS)
+      ShowSheet(number)
+      model.GetSceneTransform().SetTransform(Transform3dCreatePosDirUp(back, along, body.transform.TransformVector(V3Create(0.0, Cos(slope), Sin(slope)))))
+      model.SetScale3d(V3Create(1.0, heap, length / (SHEET_STEP * (float)number)))
    end
 
    func Hook()
@@ -359,9 +592,9 @@ native class PropL34SandBucket : PropBase
       var buttons = controls.GetMainActionsInputScreen()
       upButton = buttons[links[BUTTON_UP]]
       downButton = buttons[links[BUTTON_DOWN]]
-      upButton.OnPress += () => SetRotate(1.0)
+      upButton.OnPress += () => SetRotate(isRotateSwapped ? -1.0 : 1.0)
       upButton.OnRelease += () => SetRotate(0.0)
-      downButton.OnPress += () => SetRotate(-1.0)
+      downButton.OnPress += () => SetRotate(isRotateSwapped ? 1.0 : -1.0)
       downButton.OnRelease += () => SetRotate(0.0)
 
       var up = controls.legacyActionLinks[DPAD_UP]
@@ -371,9 +604,9 @@ native class PropL34SandBucket : PropBase
       dpad = new InputScreen("l34_bucket_dpad", false, InputScreenPriority.GAMEPLAY_POPUP)
       dpad.AddInputAction(up)
       dpad.AddInputAction(down)
-      dpad[up].OnPress += () => SetRotate(1.0)
+      dpad[up].OnPress += () => SetRotate(isRotateSwapped ? -1.0 : 1.0)
       dpad[up].OnRelease += () => SetRotate(0.0)
-      dpad[down].OnPress += () => SetRotate(-1.0)
+      dpad[down].OnPress += () => SetRotate(isRotateSwapped ? 1.0 : -1.0)
       dpad[down].OnRelease += () => SetRotate(0.0)
    end
 
@@ -398,6 +631,7 @@ native class PropL34SandBucket : PropBase
    end
 
    func RotateBucket()
+      HideTiltControl()
       UpdateDpad()
       if rotate != 0.0
          Turn(dump, rotate * rotateSpeed, dumpLowest)
@@ -434,9 +668,11 @@ native class PropL34SandBucket : PropBase
       lastTime = now
 
       pitch = ASin(ClampFloat(body.transform.GetForward().y, -1.0, 1.0)) + floorOffset
-      edge = body.transform.TransformPoint(V3Create(0.0, edgeUp, edgeAhead))
+      edge = Seat(0.0, edgeUp, edgeAhead)
       if testRun
-         if testTruck
+         if testLook
+            RunLookTest(now)
+         elif testTruck
             RunTruckTest(now)
          else
             RunTest(now)
@@ -446,7 +682,7 @@ native class PropL34SandBucket : PropBase
       FollowBlade()
       KeepAboveGround()
       if testRun
-         shellGap = MaxFloat(shellGap, V3Dist(shell.Get<Geom>().GetPos(), body.transform.TransformPoint(V3Create(0.0, 0.0, 0.0))))
+         shellGap = MaxFloat(shellGap, V3Dist(shell.Get<Geom>().GetPos(), Seat(0.0, 0.0, 0.0)))
       end
       ReadJoints()
       ReadSpeed()
@@ -456,6 +692,7 @@ native class PropL34SandBucket : PropBase
       MoveSand()
       blade.SetEnabled(false)
       ShowFalling()
+      ShowLumps()
    end
 
    // Up or down is read from what the driver tells the joints, not from where they are: jolts while driving move them by some degrees.
@@ -881,7 +1118,7 @@ native class PropL34SandBucket : PropBase
          return
       end
       var truckText = isOverBed ? StringFormat("OVER TRUCK: it holds %s of %s m3%s | ", FloatToString(bed.GetCurrentVolume()), FloatToString(bed.GetMaxVolume()), isBedFull ? ", FULL" : "") : ""
-      var text = truckText + StringFormat("Bucket %d percent (%s m3) | lift %d, edge %s | bucket angle %d holds %d percent, 3 or D-pad up, 4 or D-pad down | edge above ground %s m", (int)(100.0 * load / capacity), FloatToString(load), (int)lift, isInSand ? "IN SAND" : "free", (int)pitch, (int)MinFloat(100.0, 100.0 * HeldNow() / capacity), FloatToString(EdgeHeight()))
+      var text = truckText + StringFormat("Bucket %d percent (%s m3) | lift %d, edge %s | bucket angle %d holds %d percent, sand %d | %s | edge above ground %s m", (int)(100.0 * load / capacity), FloatToString(load), (int)lift, isInSand ? "IN SAND" : "free", (int)pitch, (int)MinFloat(100.0, 100.0 * HeldNow() / capacity), (int)slope, isRotateSwapped ? "3 or D-pad up tips, 4 or D-pad down rolls back" : "3 or D-pad up rolls back, 4 or D-pad down tips", FloatToString(EdgeHeight()))
       DbgText2D().Text(text).Name("l34 bucket").Time(0.6)
       if testTruck
          LogRetail(LOG_CATEGORY, "edge at %s %s %s", FloatToString(edge.x), FloatToString(edge.y), FloatToString(edge.z))
@@ -975,6 +1212,22 @@ native class PropL34SandBucket : PropBase
             bed.SetVolume(bed.GetMaxVolume() - 0.4)
             NextBedTest(now)
          end
+      end
+   end
+
+   // Arm up, a full bucket, then tipped slowly over 8 seconds and rolled back.
+   func RunLookTest(now : float)
+      var time = now - stepStart
+      if time < 6.0
+         load = capacity
+         Turn(arm, -TEST_SPEED, -50.0)
+         if Rad2Deg(dump.GetMotorCurrentTargetAngle()) < -58.0
+            Turn(dump, rotateSpeed, dumpLowest)
+         end
+      elif time < 16.0
+         Turn(dump, -8.0, dumpLowest)
+      else
+         stepStart = now
       end
    end
 

@@ -74,7 +74,8 @@ The game's dozers push and flatten sand, but cannot pick it up. This script give
 | Pour above a dump truck | The sand goes into the truck; no button needed. A full truck stops it and the rest stays in the bucket |
 | Drive forward with the bucket low | Pushes low sand along in front of it |
 
-- The arm and the bucket use the game's own dozer controls. Keys 3 and 4, or D-pad up and down while L1 or R1 is held, also turn the bucket.
+- The arm and the bucket use the game's own dozer controls. Keys 3 and 4 also turn the bucket: 3 tips it, 4 rolls it back. On a controller it is D-pad up and down while L1 or R1 is held. `isRotateSwapped = false` swaps them.
+- The slider for the blade's sideways tilt is taken off the screen, because the bucket does not use it.
 - 4.5 m³ is more than the bucket would really hold. It is meant for gameplay: two loads fill the Tayga dump truck (8.9 m³).
 
 How it works:
@@ -82,14 +83,17 @@ How it works:
 - `ScoopSand()` measures the sand around the edge before and after each step and adds only the difference to the load, so sand does not appear from nothing (within about 1 % in the tests).
 - `HeldNow()` says how much sand can lie in the bucket at its angle. What is above that slides out in `PourSand()`.
 - `FindBed()` and `CheckBed()` look for a dump truck's load space under the edge. `PourIntoBed()` then raises the truck's own load, so the truck shows the sand and can tip it out as usual.
+- `ShowSand()` lets the sand in the bucket slide along the floor to the edge while the bucket tips. A full bucket has a round mound that is flat from half full. `ShowLumps()` drops loose lumps over the edge.
+- `mountUp` and `mountBack` set where the bucket hangs on the dozer's plate.
 - The bucket and the sand in it are our own models, made by the Blender scripts in [`loader-bucket/model`](loader-bucket/model). The script hides the game's blade under the ground.
 
 Known limits:
 
 - Sand is removed with `DbgRemoveSand`, as in the sweeper.
 - The bucket has no collision of its own, and the dozer does not feel the weight of the sand.
-- Pouring into a truck was tested with the Tayga 6455B only. Slopes and multiplayer were not tested.
-- `testRun`, `testTruck`, `testLowPile` and the measuring functions are only for testing.
+- Pouring into a truck was tested with the Tayga 6455B only, and not again since the bucket was mounted higher. Slopes, multiplayer and a real controller were not tested.
+- The picture and the video show an earlier version of the bucket.
+- `testRun`, `testTruck`, `testLowPile`, `testLook` and the measuring functions are only for testing.
 
 ## Crew bus
 
