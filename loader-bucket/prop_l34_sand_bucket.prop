@@ -1,0 +1,29 @@
+shellDesc   =   {
+   type   =   {
+      properties   =   {
+         geom   =   {
+            nameTpl   =   "l34_bucket_mod"
+         }
+      }
+      __type   =   "iactor"
+   }
+   __type   =   "IactorDesc"
+}
+sandDesc   =   {
+   type   =   {
+      properties   =   {
+         geom   =   {
+            nameTpl   =   "l34_bucket_sand_mod"
+         }
+      }
+      __type   =   "iactor"
+   }
+   __type   =   "IactorDesc"
+}
+fallDesc   =   {
+   type   =   {
+      __type   =   "gpu_sand_pour"
+   }
+   __type   =   "IactorDesc"
+}
+__type   =   "prop_base"

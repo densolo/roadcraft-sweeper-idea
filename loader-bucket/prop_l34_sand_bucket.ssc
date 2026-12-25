@@ -1,0 +1,1086 @@
+#file "prop_l34_sand_bucket.prop"
+import debug.debug_render
+import extensions.misc.colors
+import game.truck.grader.prop_truck_view_grader_controller
+import game.truck.grader.truck_grader_state
+import game.truck.player_input_truck_controller
+import game.truck.prop_load_volume_controller
+import game.truck.truck_manager_rb
+import input.input_screen_priority_enum
+import main.game_session.game_session
+import main.global_typemap
+import math.math
+import math.obb
+import math.transform
+import math.vector_2d
+import math.vector_3d
+import packages.package_input_screen.input_screen
+import packages.package_input_screen.input_screen_event
+import physics.phys_constraint_instance
+import physics.phys_system
+import physics.prop_phys_system
+import physics.rigid_body
+import ssl.async_scheduler
+import ssl.classes.ssl_desc
+import ssl.geom
+import ssl.iactor
+import ssl.lib.global_engine
+import ssl.lib.logging
+import ssl.lib.string
+import ssl.prop_base
+import ssl.scene_transform
+import ssl.sfx
+import terraforming.prop_terraforming_bucket
+import terraforming.terraforming_system
+import trucks.prop_truck
+
+enum BucketStep
+   NONE
+   DIG
+   PUSH
+   LIFT
+   CARRY
+   POUR
+   LIFT_AGAIN
+   TIP
+   TIP_BACK
+   LOWER
+   GRAB_AGAIN
+   DONE
+end
+
+// Experiment for the Mod Editor: the Kronenwerk L34 scoops sand with its bucket, carries it and pours it out.
+// The game's own MANUAL mode moves the arm and the bucket.
+// The bucket is our own model (build_bucket.py). It follows the blade's body, and the game's blade is moved out of sight.
+// "Lift" is how many degrees the arm is above the place where the edge touches level ground.
+// Push: driving forward with the bucket low moves the sand from the edge to a heap in front of it, at most pushHeap at a time.
+// When the heap is higher than pushMaxHeight nothing is pushed any more: the bucket goes into the sand.
+// The game's blade cannot do it: its lower edge is 0.36 m above the bucket's edge. It is switched off.
+// Grab: when the edge is in the sand (below its surface) and the bucket goes up, by the arm or by turning, it takes the sand there, row by row, until it is full.
+// The height of the arm does not matter. Sand that was just poured is not taken back until the edge goes down into it or has left it.
+// Pour: by weight, like the game's dump trucks. HOLD says how full the bucket can be at its angle to the horizon; what is above that slides over the edge,
+// faster when there is more of it. It stops when the rest lies flat enough, when a pile reaches the edge, and when the edge is less than pourEndHeight above the ground.
+// The game stops the bucket joint at -90; this script lets it go on to dumpLowest, or the raised bucket could not be emptied.
+// Into a truck: when the load space of a dump truck is under the edge, the sand goes into the truck instead of onto the ground. No button is needed.
+// When the truck is full it stops and the rest stays in the bucket.
+// Buttons: the game's free action slots 3 and 4 (keys 3 and 4) rotate the bucket up and down while held.
+// On a controller D-pad up and down do it, but only while the lift control (L1) or blade control (R1) is on: otherwise D-pad up is the game's "recover vehicle".
+// The sideways tilt is locked.
+// The sand in the bucket is a second model (build_sand.py) with one part for every twelfth of a full load; one part is shown at a time.
+// Tilt of the bucket = 48 + dump - arm, in degrees. The arm goes from 0 (down) to -70 (up), dump from -90 to 0.
+// The load is measured: sand on the ground before minus after, so no sand appears or vanishes.
+[brand("prop_l34_sand_bucket", ".prop")]
+native class PropL34SandBucket : PropBase
+   constructor = delete
+
+   // Cubic metres. More than the model could really hold (about 1.5), so that a dump truck is full after two buckets.
+   [editor] var capacity : float = 4.5
+   [editor] var shellDesc : IactorDesc
+   [editor] var sandDesc : IactorDesc
+   [editor] var fallDesc : IactorDesc
+   // Cutting edge of the shell, measured from the blade's own bone: up and forward. The same as EDGE plus FORWARD in build_bucket.py.
+   [editor] var edgeUp : float = -1.22
+   [editor] var edgeAhead : float = 1.57
+   // The edge may go this far into the ground; then the arm is held up.
+   [editor] var maxDepth : float = 0.05
+   [editor] var halfWidth : float = 1.5
+   // Degrees between the bone's forward direction and the bucket floor.
+   [editor] var floorOffset : float = 0.0
+   // Height of the edge above the bare ground, in metres, from which it pours and at which it stops.
+   [editor] var pourFromHeight : float = 0.7
+   [editor] var pourEndHeight : float = 0.5
+   // Cubic metres per second when a third of a full load or more is too much for the angle.
+   [editor] var pourPerSecond : float = 8.0
+   [editor] var pushSand : bool = true
+   // Driving slower than this (m/s) pushes nothing.
+   [editor] var pushFromSpeed : float = 0.15
+   [editor] var pushAhead : float = 0.7
+   // Cubic metres moved at a time.
+   [editor] var pushHeap : float = 1.2
+   // Sand higher than this in front of the bucket cannot be pushed.
+   [editor] var pushMaxHeight : float = 0.6
+   // Degrees per second while a rotate button is held; the game's own speed for this joint is 28.6.
+   [editor] var rotateSpeed : float = 28.6
+   [editor] var dumpLowest : float = -150.0
+   [editor] var minSandHeight : float = 0.01
+   // Touches loose stones but not the ground, so the bucket can pass through sand.
+   [editor] var bucketLayer : string = "recovery_scanner"
+   [editor] var testRun : bool = false
+   // Another test: a full bucket over a dump truck; somebody has to drive the edge over its bed.
+   [editor] var testTruck : bool = false
+   // A low pile (0.5 m) instead of a high one, to see the pushing.
+   [editor] var testLowPile : bool = false
+
+   const LOG_CATEGORY = "l34_bucket"
+   const BUCKET_BODY = "BoneDump_cdt"
+   const ARM = "arm"
+   const DUMP = "dump"
+   const SIDE_TILT = "dump_tilt"
+   const FALL_SFX = "part_gpu_sand_pour"
+   const FALLS = 3
+   // Places in the game's list of action buttons, counted from 0.
+   const BUTTON_UP = 2
+   const BUTTON_DOWN = 3
+   // Places in the list of the older crane controls: D-pad up and down (keys 8 and 9).
+   const DPAD_UP = 7
+   const DPAD_DOWN = 8
+   const LEVELS = 12
+   const ROWS = 5
+   // Seconds in which the bucket has to start going up after its edge was in the sand.
+   const CONTACT_TIME = 0.7
+   const LAST_ACROSS = 8
+   const REMOVE_RADIUS = 0.35
+   const POUR_RADIUS = 0.6
+   const PI = 3.14159
+   const CELL = 0.25
+   // Sand is taken and added a few frames later, so each step is measured after a pause.
+   const WAIT_FRAMES = 10
+   // Thinner layers than about 2 cm are ignored by the game, so sand falls in portions at least this high.
+   const MIN_DROP = 0.06
+   const TEST_SPEED = 20.0
+   // The game's dump trucks all use this name for the sand in the bed.
+   const BED_MESH = "_load_volume"
+   const BED_SEARCH = 15.0
+
+   [require] var geom : Geom
+   [require] var phys : PropPhysSystem
+   [require] var picker : PropTruckViewGraderController
+   [require] var blade : PropTerraformingBucket
+
+   var scheduler : AsyncScheduler = new AsyncScheduler()
+   var ground : TerraformingSystem
+   var body : RigidBody
+   var arm : PhysConstraintInstance
+   var dump : PhysConstraintInstance
+   var sideTilt : PhysConstraintInstance
+   var upButton : InputScreenEvent
+   var downButton : InputScreenEvent
+   var controls : PlayerInputTruckController
+   var dpad : InputScreen
+   var isDpadOn : bool = false
+   var rotate : float = 0.0
+   var isHooked : bool = false
+
+   var load : float = 0.0
+   var pitch : float = 0.0
+   var edge : Vector3d
+   var lastTime : float = 0.0
+   var delta : float = 0.0
+
+   var shell : Iactor
+   var shellGap : float = 0.0
+   var sand : Iactor
+   var shownLoad : float = 0.0
+   var shownLevel : int = 0
+
+   var lift : float = 0.0
+   var isGoingUp : bool = false
+   var tiltMark : float = 0.0
+   var isRising : bool = false
+   var risingTime : float = -10.0
+   var isPouring : bool = false
+   // Share of a full load that stays in, for bucket angles from -40 to 40 in steps of 10 (hold_table.py).
+   var hold : array<float> = new array<float>()
+   var nextSpot : int = 0
+
+   // The nearest dump truck, and whether its bed is under the edge now.
+   var bed : PropLoadVolumeController
+   var isOverBed : bool = false
+   var isBedFull : bool = false
+   var bedTest : int = 0
+   var bedBefore : float = 0.0
+   var falls : array<Iactor> = new array<Iactor>()
+   var fallUntil : float = -1.0
+   var isFalling : bool = false
+
+   // Sand taken at the edge that still has to be put in front of it.
+   var pushed : float = 0.0
+   var isPushStep : bool = false
+   var putTries : int = 0
+   // Balance of the sand around the bucket since the push began: more than 0 = pushing has made sand.
+   var balanceAt : Vector3d
+   var balanceStart : float = 0.0
+   var balanceTime : float = -10.0
+   var surplus : float = 0.0
+   var speed : float = 0.0
+   var lastPlace : Vector3d
+
+   // Where and when the edge was last in the sand.
+   var contactAt : Vector3d
+   var contactTime : float = -10.0
+   var isInSand : bool = false
+   var scoopFrom : Vector3d
+   // Height of the edge when it last poured; 100 = the poured sand may be taken.
+   var pourEdge : float = 100.0
+
+   var isScooping : bool = false
+   var nextRow : int = 0
+
+   var waitFrames : int = 0
+   var pendingSign : float = 0.0
+   var pendingBefore : float = 0.0
+   var measureAt : Vector3d
+
+   var step : BucketStep = BucketStep.NONE
+   var stepStart : float = 0.0
+   var startTime : float = -1.0
+   var pileAt : Vector3d
+   var lineAhead : Vector3d
+   var pileVolume : float = 0.0
+   var poured : float = 0.0
+   var pushedInTest : float = 0.0
+   var pushedAt : float = 0.0
+   var groundBefore : float = 0.0
+   var loadBefore : float = 0.0
+
+   handler OnInitLevel()
+      ground = $globalStorage.Get<TerraformingSystem>()
+      LogRetail(LOG_CATEGORY, "bucket script ready")
+      scheduler.EachFrame(Update)
+      scheduler.Schedule(500, 500, Report)
+      scheduler.Schedule(500, 500, FindBed)
+   end
+
+   override Terminate()
+      scheduler.CancelAll()
+      upButton?.OnPress.Clear(this)
+      upButton?.OnRelease.Clear(this)
+      downButton?.OnPress.Clear(this)
+      downButton?.OnRelease.Clear(this)
+      dpad?.Terminate()
+      shell?.Terminate()
+      sand?.Terminate()
+      for var fall in falls
+         fall.Terminate()
+      end
+      parent.Terminate()
+   end
+
+   func AttachShell()
+      shell = shellDesc.Create(body.transform)
+      sand = sandDesc.Create(body.transform)
+      for var i = 1 to FALLS
+         var fall = fallDesc.Create(body.transform)
+         fall.Get<Sfx>().StopAllSfxes()
+         falls.Add(fall)
+      end
+      for var i = 1 to LEVELS
+         sand.Get<Geom>().HideObj(LevelName(i))
+      end
+      LogRetail(LOG_CATEGORY, "shell attached")
+   end
+
+   // The game's own picture of sand falling out of a truck bed, three times along the edge.
+   func ShowFalling()
+      var wanted = lastTime < fallUntil
+      for var i = 0 to FALLS - 1
+         var pos = edge.Clone()
+         pos.Add(V3Scale(body.transform.GetLeft(), 0.9 * (float)(i - 1)))
+         falls[i].Get<Geom>().GetSceneTransform().SetTransform(Transform3dCreate(pos, V3Create(0.0, 0.0, 0.0)))
+         if wanted and !isFalling
+            falls[i].Get<Sfx>().StartSfx(FALL_SFX)
+         elif !wanted and isFalling
+            falls[i].Get<Sfx>().StopSfx(FALL_SFX)
+         end
+      end
+      isFalling = wanted
+   end
+
+   // Cubic metres that stay in the bucket at its present angle. The angle is the real one, so a slope under the wheels counts as well.
+   func HeldNow() : float
+      var place = (pitch + 40.0) / 10.0
+      if place >= (float)(hold.Count() - 1)
+         return capacity + 0.2
+      end
+      place = MaxFloat(place, 0.0)
+      var i = (int)place
+      return capacity * (hold[i] + (hold[i + 1] - hold[i]) * (place - (float)i))
+   end
+
+   // Every frame, because the physics puts the blade back. The blade is part of the dozer's body model and cannot be hidden by name.
+   // Shrinking alone leaves it at about half size, so it is also moved far below the ground.
+   func FollowBlade()
+      shell.Get<Geom>().GetSceneTransform().SetTransform(body.transform)
+      var away = Transform3dCreate(V3Add(body.transform.GetPosition(), V3Create(0.0, -30.0, 0.0)))
+      away.SetScale(V3Create(0.001, 0.001, 0.001))
+      geom.SetObjTransform(BUCKET_BODY, away, false)
+      ShowSand()
+   end
+
+   func LevelName(level : int) : string
+      return StringFormat("bucket_sand_%d", level)
+   end
+
+   func ShowSand()
+      var step = 2.5 * delta
+      shownLoad = shownLoad + ClampFloat(load - shownLoad, -step, step)
+      var level = shownLoad < 0.03 ? 0 : (int)ClampFloat(shownLoad / capacity * (float)LEVELS + 0.5, 1.0, (float)LEVELS)
+      var model = sand.Get<Geom>()
+      if level != shownLevel
+         if shownLevel > 0
+            model.HideObj(LevelName(shownLevel))
+         end
+         if level > 0
+            model.ShowObj(LevelName(level))
+         end
+         shownLevel = level
+      end
+      model.GetSceneTransform().SetTransform(body.transform)
+   end
+
+   func Hook()
+      isHooked = true
+      var system = phys.GetPhysSys()
+      body = system.GetBody(BUCKET_BODY)
+      arm = system.GetConstraintInstance(ARM)
+      dump = system.GetConstraintInstance(DUMP)
+      sideTilt = system.GetConstraintInstance(SIDE_TILT)
+      dump.UpdateAngularLimits(Deg2Rad(dumpLowest), 0.0)
+      hold.Add(0.0)
+      hold.Add(0.0)
+      hold.Add(0.01)
+      hold.Add(0.11)
+      hold.Add(0.25)
+      hold.Add(0.43)
+      hold.Add(0.65)
+      hold.Add(0.91)
+      hold.Add(1.0)
+      startTime = GetElapsedTimeFromStart()
+      LogShape()
+      body.SetCollisionLayer(bucketLayer)
+      picker.GetState().graderMode.Set(GraderModes.MANUAL)
+      AttachShell()
+      BindButtons()
+   end
+
+   func BindButtons()
+      controls = $globalStorage.Get<GameSession>().GetTruckInputController()
+      var links = controls.GetActionInputLinks()
+      var buttons = controls.GetMainActionsInputScreen()
+      upButton = buttons[links[BUTTON_UP]]
+      downButton = buttons[links[BUTTON_DOWN]]
+      upButton.OnPress += () => SetRotate(1.0)
+      upButton.OnRelease += () => SetRotate(0.0)
+      downButton.OnPress += () => SetRotate(-1.0)
+      downButton.OnRelease += () => SetRotate(0.0)
+
+      var up = controls.legacyActionLinks[DPAD_UP]
+      var down = controls.legacyActionLinks[DPAD_DOWN]
+      LogRetail(LOG_CATEGORY, "D-pad actions: %s and %s", up.GetAction().GetName(), down.GetAction().GetName())
+      // Above the game's own actions on the same buttons (refuel, recover, action 8 and 9), or those answer first.
+      dpad = new InputScreen("l34_bucket_dpad", false, InputScreenPriority.GAMEPLAY_POPUP)
+      dpad.AddInputAction(up)
+      dpad.AddInputAction(down)
+      dpad[up].OnPress += () => SetRotate(1.0)
+      dpad[up].OnRelease += () => SetRotate(0.0)
+      dpad[down].OnPress += () => SetRotate(-1.0)
+      dpad[down].OnRelease += () => SetRotate(0.0)
+   end
+
+   func UpdateDpad()
+      var wanted = picker.IsActive() and (controls.IsFirstInputModeEnabled() or controls.IsSecondInputModeEnabled())
+      if wanted != isDpadOn
+         isDpadOn = wanted
+         LogRetail(LOG_CATEGORY, "button: D-pad %s", wanted ? "on" : "off")
+      end
+      // In the test it is always on, because the test cannot hold the lift control and press a key at once.
+      if wanted or testRun
+         dpad.Awake()
+      else
+         dpad.Sleep()
+      end
+   end
+
+   func SetRotate(direction : float)
+      // Only while somebody drives this dozer.
+      rotate = picker.IsActive() ? direction : 0.0
+      LogRetail(LOG_CATEGORY, "button: rotate %s, bucket joint at %s", FloatToString(rotate), FloatToString(Rad2Deg(dump.GetCurrentAngle())))
+   end
+
+   func RotateBucket()
+      UpdateDpad()
+      if rotate != 0.0
+         Turn(dump, rotate * rotateSpeed, dumpLowest)
+      end
+      picker.GetState().bladeAngle.Set(0.0)
+      sideTilt.SetMotorTargetAngleImmediately(0.0)
+   end
+
+   // The collision box in the bone's own directions: left, up, forward.
+   func LogShape()
+      var low = V3Create(100.0, 100.0, 100.0)
+      var high = V3Create(-100.0, -100.0, -100.0)
+      for var corner in body.GetObb().GetVertices()
+         var p = body.transform.TransformPointInvert(corner)
+         low.x = MinFloat(low.x, p.x)
+         low.y = MinFloat(low.y, p.y)
+         low.z = MinFloat(low.z, p.z)
+         high.x = MaxFloat(high.x, p.x)
+         high.y = MaxFloat(high.y, p.y)
+         high.z = MaxFloat(high.z, p.z)
+      end
+      LogRetail(LOG_CATEGORY, "bucket box left %s to %s, up %s to %s, forward %s to %s", FloatToString(low.x), FloatToString(high.x), FloatToString(low.y), FloatToString(high.y), FloatToString(low.z), FloatToString(high.z))
+   end
+
+   func Update()
+      if picker.GetState() == null
+         return
+      end
+      if !isHooked
+         Hook()
+      end
+      var now = GetElapsedTimeFromStart()
+      delta = MinFloat(now - lastTime, 0.1)
+      lastTime = now
+
+      pitch = ASin(ClampFloat(body.transform.GetForward().y, -1.0, 1.0)) + floorOffset
+      edge = body.transform.TransformPoint(V3Create(0.0, edgeUp, edgeAhead))
+      if testRun
+         if testTruck
+            RunTruckTest(now)
+         else
+            RunTest(now)
+         end
+      end
+      RotateBucket()
+      FollowBlade()
+      KeepAboveGround()
+      if testRun
+         shellGap = MaxFloat(shellGap, V3Dist(shell.Get<Geom>().GetPos(), body.transform.TransformPoint(V3Create(0.0, 0.0, 0.0))))
+      end
+      ReadJoints()
+      ReadSpeed()
+      CheckContact()
+      CheckBed()
+      CheckPouring()
+      MoveSand()
+      blade.SetEnabled(false)
+      ShowFalling()
+   end
+
+   // Up or down is read from what the driver tells the joints, not from where they are: jolts while driving move them by some degrees.
+   func ReadJoints()
+      var armNow = Rad2Deg(arm.GetCurrentAngle())
+      var dumpNow = Rad2Deg(dump.GetCurrentAngle())
+      // Measured: the edge touches level ground with the arm at -7 when dump is -56, and at -21 when dump is -90.
+      lift = ClampFloat(-7.0 + (dumpNow + 56.0) * 0.41, -25.0, 0.0) - armNow
+      var tilt = 48.0 + Rad2Deg(dump.GetMotorCurrentTargetAngle()) - Rad2Deg(arm.GetMotorCurrentTargetAngle())
+      if isGoingUp
+         if tilt > tiltMark + 0.05
+            tiltMark = tilt
+            risingTime = lastTime
+         end
+         if tilt < tiltMark - 1.0
+            isGoingUp = false
+            tiltMark = tilt
+         end
+      else
+         tiltMark = MinFloat(tiltMark, tilt)
+         if tilt > tiltMark + 1.0
+            isGoingUp = true
+            tiltMark = tilt
+            risingTime = lastTime
+         end
+      end
+      // isGoingUp stays until the bucket goes down, so a closed bucket does not pour; isRising ends when it stands still.
+      isRising = isGoingUp and lastTime - risingTime < 0.4
+   end
+
+   func ReadSpeed()
+      var place = geom.GetPos().Clone()
+      if lastPlace != null and delta > 0.001
+         speed = V3DotProduct(V3Subtract(place, lastPlace), geom.GetTransform().GetForward()) / delta
+      end
+      lastPlace = place
+   end
+
+   // Single steps are measured a little too early while sand still slides, so the errors would add up in a long push.
+   // A big jump is not ours (a truck tipping nearby) and starts a new balance, like a pause of a second.
+   func CheckBalance()
+      surplus = 0.0
+      if balanceAt != null and lastTime - balanceTime < 1.0
+         surplus = VolumeAround(balanceAt) - balanceStart
+         if AbsFloat(surplus) > 0.4
+            surplus = 0.0
+            balanceAt = null
+         end
+      else
+         balanceAt = null
+      end
+      if balanceAt == null or V3Dist(balanceAt, edge) > 1.5
+         balanceAt = edge.Clone()
+         balanceStart = VolumeAround(balanceAt) - surplus
+      end
+      balanceTime = lastTime
+   end
+
+   // Takes the sand along the edge; MoveSand puts it down in front as soon as it is measured.
+   [debug]
+   func PushSand()
+      if !pushSand or isRising or speed < pushFromSpeed or EdgeHeight() > 0.3
+         return
+      end
+      var ahead = edge.Clone()
+      ahead.Add(V3Scale(geom.GetTransform().GetForward(), pushAhead))
+      if SandAcross(ahead) > pushMaxHeight
+         return
+      end
+      var spots = new array<Vector3d>()
+      var room = pushHeap
+      for var row = 0 to 2
+         var middle = edge.Clone()
+         middle.Add(V3Scale(geom.GetTransform().GetForward(), 0.1 - 0.4 * (float)row))
+         for var i = -LAST_ACROSS / 2 to LAST_ACROSS / 2
+            var pos = RowPoint(middle, (float)i)
+            var height = ground.GetSandHeightAt(pos)
+            if height > MaxFloat(EdgeHeight(), 0.03) and room > 0.0
+               spots.Add(pos)
+               room = room - SpotVolume(height)
+            end
+         end
+      end
+      if spots.Count() == 0
+         return
+      end
+      CheckBalance()
+      BeginMeasure(edge, -1.0)
+      isPushStep = true
+      for var pos in spots
+         ground.DbgRemoveSand(V2Create(pos.x, pos.z), REMOVE_RADIUS)
+      end
+   end
+
+   // Average height of the sand on the whole width of the bucket.
+   func SandAcross(middle : Vector3d) : float
+      var sum : float = 0.0
+      for var i = -2 to 2
+         sum = sum + MaxFloat(ground.GetSandHeightAt(RowPoint(middle, 2.0 * (float)i)), 0.0)
+      end
+      return sum / 5.0
+   end
+
+   // About how much sand one of the spots in a row takes away.
+   func SpotVolume(height : float) : float
+      return height * 2.0 * REMOVE_RADIUS * 2.0 * halfWidth / (float)LAST_ACROSS
+   end
+
+   // Remembers when and where the edge was in the sand.
+   func CheckContact()
+      var height = EdgeHeight()
+      if height > pourEdge + 0.3
+         pourEdge = 100.0
+      end
+      isInSand = false
+      if height > pourEdge - 0.1
+         return
+      end
+      var found = 0
+      for var row = 0 to 1
+         var middle = edge.Clone()
+         middle.Add(V3Scale(geom.GetTransform().GetForward(), 0.5 * (float)row))
+         for var i = -2 to 2
+            var pos = RowPoint(middle, 2.0 * (float)i)
+            var sandHeight = ground.GetSandHeightAt(pos)
+            // On the ground any sand counts; higher up the edge has to be below the surface.
+            if sandHeight > minSandHeight and edge.y < ground.GetHeightWithoutSandAt(pos) + MaxFloat(sandHeight - 0.03, 0.15)
+               found = found + 1
+            end
+         end
+      end
+      isInSand = found >= 2
+      if isInSand
+         contactAt = edge.Clone()
+         contactTime = lastTime
+      end
+   end
+
+   func PutInFront()
+      DropSand(pushed, pushAhead)
+      isPushStep = true
+      putTries = putTries + 1
+   end
+
+   // The shell has no collision of its own, so the script stops it at the ground.
+   func KeepAboveGround()
+      // One degree of the arm moves the edge about 0.08 m. The arm may go down only as far as there is room left.
+      var room = EdgeHeight() + maxDepth
+      var lowest = ClampFloat(Rad2Deg(arm.GetCurrentAngle()) + room * 12.0, -70.0, 0.0)
+      if Rad2Deg(arm.GetMotorCurrentTargetAngle()) > lowest
+         // This is not the driver going up.
+         tiltMark = tiltMark + Rad2Deg(arm.GetMotorCurrentTargetAngle()) - lowest
+         arm.SetMotorTargetAngleImmediately(Deg2Rad(lowest))
+      end
+   end
+
+   // Going up never pours: the bucket is being filled or closed.
+   func CheckPouring()
+      var isBlocked = isGoingUp or load <= 0.01 or isBedFull or EdgeHeight() < (isPouring ? pourEndHeight : pourFromHeight) or EdgeHeight() < ground.GetSandHeightAt(edge) + 0.05
+      var excess = load - HeldNow()
+      if isPouring
+         if isBlocked or excess <= 0.0
+            isPouring = false
+            pourEdge = EdgeHeight()
+            LogRetail(LOG_CATEGORY, "pouring ended at lift %s, tilt %s, edge %s m, load %s, holds %s", FloatToString(lift), FloatToString(pitch), FloatToString(EdgeHeight()), FloatToString(load), FloatToString(HeldNow()))
+         end
+      elif !isBlocked and (excess > 0.07 or HeldNow() < 0.02)
+         isPouring = true
+         LogRetail(LOG_CATEGORY, "pouring starts at lift %s, tilt %s, edge %s m, load %s, holds %s", FloatToString(lift), FloatToString(pitch), FloatToString(EdgeHeight()), FloatToString(load), FloatToString(HeldNow()))
+      end
+   end
+
+   func MoveSand()
+      if waitFrames > 0
+         waitFrames = waitFrames - 1
+         if waitFrames == 0
+            var change = (VolumeAround(measureAt) - pendingBefore) * pendingSign
+            if isPushStep
+               if pendingSign < 0.0
+                  pushed = MaxFloat(change - surplus, 0.0)
+                  pushedInTest = pushedInTest + pushed
+                  putTries = 0
+               else
+                  // A little less arrives than was asked for; the rest follows, but at most twice more: in a sliding pile the numbers never agree.
+                  pushed = putTries < 3 ? MaxFloat(pushed - change, 0.0) : 0.0
+               end
+               return
+            end
+            load = MaxFloat(load - change * pendingSign, 0.0)
+            poured = poured + MaxFloat(change * pendingSign, 0.0)
+            LogRetail(LOG_CATEGORY, "%s %s m3, load %s, near the pile %s", pendingSign < 0.0 ? "took" : "poured", FloatToString(change), FloatToString(load), FloatToString(testRun and pileAt != null ? VolumeInSquare(pileAt, 32) : 0.0))
+         end
+         return
+      end
+      if pushed > 0.02 and isRising and load + pushed < capacity
+         // The bucket goes up while it was pushing: the sand at the edge goes in instead.
+         load = load + pushed
+         balanceAt = null
+         LogRetail(LOG_CATEGORY, "took %s m3 that was being pushed, load %s", FloatToString(pushed), FloatToString(load))
+         pushed = 0.0
+      elif pushed > 0.02
+         PutInFront()
+      elif load > capacity + 0.2
+         // Too full: the rest falls off in front of the edge.
+         DropSand(load - capacity, 0.6)
+      elif isPouring
+         isScooping = false
+         PourSand()
+      else
+         ScoopSand()
+         if !isScooping and waitFrames == 0
+            PushSand()
+         end
+      end
+   end
+
+   func BeginMeasure(center : Vector3d, sign : float)
+      measureAt = center.Clone()
+      pendingBefore = VolumeAround(measureAt)
+      pendingSign = sign
+      waitFrames = WAIT_FRAMES
+      isPushStep = false
+   end
+
+   // 5 m to each side: with 3 m, sand that slid out of the square was not counted, and pouring made about 1 % more sand.
+   func VolumeAround(center : Vector3d) : float
+      return VolumeInSquare(center, 20)
+   end
+
+   // Cubic metres of loose sand in a square; cells is the number of cells from the centre to the side.
+   func VolumeInSquare(center : Vector3d, cells : int) : float
+      // Always the same points on the map, so two measurements can be compared.
+      var x = CELL * (float)(int)(center.x / CELL)
+      var z = CELL * (float)(int)(center.z / CELL)
+      var sum : float = 0.0
+      for var i = -cells to cells
+         for var k = -cells to cells
+            var pos = V3Create(x + CELL * (float)i, center.y, z + CELL * (float)k)
+            sum = sum + MaxFloat(ground.GetSandHeightAt(pos), 0.0)
+         end
+      end
+      return sum * CELL * CELL
+   end
+
+   // Going up with the edge in the sand grabs; one row after the other goes in, from the front to the back.
+   [debug]
+   func ScoopSand()
+      if !isScooping
+         if isRising and lastTime - contactTime < CONTACT_TIME and load < capacity - 0.05
+            isScooping = true
+            if balanceAt != null
+               // What the last push made too much is not put into the bucket.
+               CheckBalance()
+               load = load - surplus
+               balanceAt = null
+            end
+            // The rows stay where the edge was in the sand, although it goes on rising.
+            scoopFrom = contactAt.Clone()
+            LogRetail(LOG_CATEGORY, "grab starts: edge %s m above the ground, sand there %s m, lift %s, bucket angle %s", FloatToString(EdgeHeight()), FloatToString(SandAcross(scoopFrom)), FloatToString(lift), FloatToString(pitch))
+            nextRow = 0
+         end
+         return
+      end
+      if !isGoingUp or nextRow >= ROWS or load >= capacity - 0.05
+         isScooping = false
+         // While the edge is still in the sand the next frame starts again, so sand that slides in is taken as well.
+         return
+      end
+      var row = scoopFrom.Clone()
+      row.Add(V3Scale(geom.GetTransform().GetForward(), 0.5 - 0.3 * (float)nextRow))
+      nextRow = nextRow + 1
+      // From the middle outwards, only as many spots as still fit into the bucket.
+      var spots = new array<Vector3d>()
+      var room = capacity - load
+      for var i = 0 to LAST_ACROSS
+         var side = i % 2 == 0 ? -1.0 : 1.0
+         var pos = RowPoint(row, side * (float)((i + 1) / 2))
+         var height = ground.GetSandHeightAt(pos)
+         if height > minSandHeight and room > 0.0
+            spots.Add(pos)
+            room = room - 1.3 * SpotVolume(height)
+         end
+      end
+      if spots.Count() == 0
+         return
+      end
+      BeginMeasure(row, -1.0)
+      for var pos in spots
+         ground.DbgRemoveSand(V2Create(pos.x, pos.z), REMOVE_RADIUS)
+      end
+   end
+
+   func RowPoint(row : Vector3d, fromMiddle : float) : Vector3d
+      var pos = row.Clone()
+      pos.Add(V3Scale(geom.GetTransform().GetLeft(), 2.0 * halfWidth * fromMiddle / (float)LAST_ACROSS))
+      return pos
+   end
+
+   func FindBed()
+      bed = null
+      if edge == null
+         return
+      end
+      var nearest = BED_SEARCH
+      for var truck in $globalStorage.Get<TruckManagerRb>().GetTrucks()
+         var found = truck.owner.TryGet<PropLoadVolumeController>()
+         if found != null and truck.owner != owner
+            var distance = V3Dist(truck.owner.Get<Geom>().GetPos(), edge)
+            if distance < nearest and truck.owner.Get<Geom>().GetObjIdByName(BED_MESH) >= 0
+               nearest = distance
+               bed = found
+            end
+         end
+      end
+   end
+
+   func BedBox() : Obb
+      var model = bed.owner.Get<Geom>()
+      return model.GetObjObbById(model.GetObjIdByName(BED_MESH))
+   end
+
+   // Over the bed = at least two of three places along the edge are above it. The box may lie in any direction, so its upright axis is left out.
+   // The edge has to come from above the walls. After that it may swing over the far side and dip into the bed, as it does while the bucket tips.
+   func CheckBed()
+      var was = isOverBed
+      isOverBed = false
+      isBedFull = false
+      if bed != null
+         var box = BedBox()
+         var inside = 0
+         var margin = was ? 0.8 : 0.3
+         var lowest = was ? -0.8 : 0.5
+         for var i = -1 to 1
+            var pos = edge.Clone()
+            pos.Add(V3Scale(body.transform.GetLeft(), 0.9 * (float)i))
+            var away = V3Subtract(pos, box.GetCenter())
+            var size = box.GetSize()
+            if away.y > lowest and away.y < 5.0 and IsWithin(away, box.GetXAxis(), 0.5 * size.x + margin) and IsWithin(away, box.GetYAxis(), 0.5 * size.y + margin) and IsWithin(away, box.GetZAxis(), 0.5 * size.z + margin)
+               inside = inside + 1
+            end
+         end
+         isOverBed = inside >= 2
+         isBedFull = isOverBed and bed.GetMaxVolume() - bed.GetCurrentVolume() < 0.02
+      end
+      if isOverBed != was
+         LogRetail(LOG_CATEGORY, "truck bed under the edge: %s", isOverBed ? "yes" : "no")
+      end
+   end
+
+   func IsWithin(away : Vector3d, axis : Vector3d, reach : float) : bool
+      var direction = axis.Clone()
+      direction.Normalize()
+      return AbsFloat(direction.y) > 0.7 or AbsFloat(V3DotProduct(away, direction)) < reach
+   end
+
+   // Every frame a little; nothing has to be measured, because the truck knows its load.
+   func PourIntoBed(excess : float, speed : float)
+      var room = bed.GetMaxVolume() - bed.GetCurrentVolume()
+      var amount = MinFloat(MinFloat(excess, room), speed * delta)
+      if HeldNow() < 0.02 and load < 0.03
+         amount = MinFloat(load, room)
+      end
+      if amount > 0.0
+         bed.SetVolumeWithoutDelta(bed.GetCurrentVolume() + amount)
+         load = MaxFloat(load - amount, 0.0)
+         poured = poured + amount
+         fallUntil = lastTime + 0.2
+      end
+   end
+
+   func PourSand()
+      var excess = load - HeldNow()
+      var speed = pourPerSecond * ClampFloat(3.0 * excess / capacity, 0.25, 1.0)
+      if isOverBed
+         PourIntoBed(excess, speed)
+         return
+      end
+      var amount = MinFloat(excess, speed * delta * (float)WAIT_FRAMES)
+      var smallest = PI * POUR_RADIUS * POUR_RADIUS * MIN_DROP
+      if amount < smallest
+         // The game ignores thinner layers, so a small flow falls in single portions, each at another place along the edge.
+         if excess < smallest and HeldNow() > 0.02
+            return
+         end
+         amount = MinFloat(smallest, load)
+      end
+      fallUntil = lastTime + 0.4
+      DropSand(amount, 0.0)
+   end
+
+   // The game's sand spot is a round column: volume = height * PI * radius * radius.
+   func DropSand(amount : float, ahead : float)
+      if ahead != pushAhead
+         balanceAt = null
+      end
+      var trf = geom.GetTransform()
+      var spot = PI * POUR_RADIUS * POUR_RADIUS
+      BeginMeasure(edge, 1.0)
+      if amount < 3.0 * spot * MIN_DROP
+         nextSpot = (nextSpot + 1) % 3
+         var pos = edge.Clone()
+         pos.Add(V3Scale(trf.GetLeft(), 0.9 * (float)(nextSpot - 1)))
+         pos.Add(V3Scale(trf.GetForward(), ahead))
+         // At least MIN_DROP high; less sand than that makes a smaller heap.
+         var radius = MinFloat(POUR_RADIUS, SqrtFloat(amount / (PI * MIN_DROP)))
+         ground.SpawnSandAt(V2Create(pos.x, pos.z), amount / (PI * radius * radius), radius, 0.0, 0.0, false)
+         return
+      end
+      for var i = -1 to 1
+         var pos = edge.Clone()
+         pos.Add(V3Scale(trf.GetLeft(), 0.9 * (float)i))
+         pos.Add(V3Scale(trf.GetForward(), ahead))
+         ground.SpawnSandAt(V2Create(pos.x, pos.z), amount / 3.0 / spot, POUR_RADIUS, 0.0, 0.0, false)
+      end
+   end
+
+   func VectorText(v : Vector3d) : string
+      return StringFormat("%s %s %s", FloatToString(v.x), FloatToString(v.y), FloatToString(v.z))
+   end
+
+   func Report()
+      if !isHooked
+         return
+      end
+      var truckText = isOverBed ? StringFormat("OVER TRUCK: it holds %s of %s m3%s | ", FloatToString(bed.GetCurrentVolume()), FloatToString(bed.GetMaxVolume()), isBedFull ? ", FULL" : "") : ""
+      var text = truckText + StringFormat("Bucket %d percent (%s m3) | lift %d, edge %s | bucket angle %d holds %d percent, 3 or D-pad up, 4 or D-pad down | edge above ground %s m", (int)(100.0 * load / capacity), FloatToString(load), (int)lift, isInSand ? "IN SAND" : "free", (int)pitch, (int)MinFloat(100.0, 100.0 * HeldNow() / capacity), FloatToString(EdgeHeight()))
+      DbgText2D().Text(text).Name("l34 bucket").Time(0.6)
+      if testTruck
+         LogRetail(LOG_CATEGORY, "edge at %s %s %s", FloatToString(edge.x), FloatToString(edge.y), FloatToString(edge.z))
+         if bed != null
+            var box = BedBox()
+            LogRetail(LOG_CATEGORY, "bed box centre %s, size %s, volume %s of %s", VectorText(box.GetCenter()), VectorText(box.GetSize()), FloatToString(bed.GetCurrentVolume()), FloatToString(bed.GetMaxVolume()))
+            LogRetail(LOG_CATEGORY, "bed axes %s | %s | %s", VectorText(box.GetXAxis()), VectorText(box.GetYAxis()), VectorText(box.GetZAxis()))
+         end
+      end
+      if testRun
+         DbgSphere().Position(edge).Radius(0.1).Color(Colors.RED).Name("l34 edge").Time(0.6)
+         LogRetail(LOG_CATEGORY, "truck at %s %s, largest gap between shell and blade %s m", FloatToString(geom.GetPos().x), FloatToString(geom.GetPos().z), FloatToString(shellGap))
+         shellGap = 0.0
+      end
+      LogRetail(LOG_CATEGORY, "%s | arm %s dump %s", text, FloatToString(Rad2Deg(arm.GetCurrentAngle())), FloatToString(Rad2Deg(dump.GetCurrentAngle())))
+   end
+
+   // ---- Test run without a driver ----
+
+   func NextStep(next : BucketStep, now : float)
+      LogRetail(LOG_CATEGORY, "STEP %d done: load %s, sand on the ground %s", (int)step, FloatToString(load), FloatToString(pileAt != null ? VolumeInSquare(pileAt, 32) : 0.0))
+      step = next
+      stepStart = now
+   end
+
+   func Turn(joint : PhysConstraintInstance, degreesPerSecond : float, low : float)
+      var target = ClampFloat(Rad2Deg(joint.GetMotorCurrentTargetAngle()) + degreesPerSecond * delta, low, 0.0)
+      joint.SetMotorTargetAngleImmediately(Deg2Rad(target))
+   end
+
+   func EdgeHeight() : float
+      return edge.y - ground.GetHeightWithoutSandAt(edge)
+   end
+
+   // Sand heights along the middle of the pile. The places stay the same while the dozer drives, so moved sand shows up as moved.
+   func LogProfile(name : string)
+      if lineAhead == null
+         lineAhead = geom.GetTransform().GetForward().Clone()
+      end
+      var text = ""
+      for var i = -5 to 14
+         var pos = pileAt.Clone()
+         pos.Add(V3Scale(lineAhead, 0.5 * (float)i))
+         text = text + StringFormat(" %d", (int)(100.0 * ground.GetSandHeightAt(pos)))
+      end
+      var across = ""
+      for var i = -7 to 7
+         var pos = edge.Clone()
+         pos.Add(V3Scale(geom.GetTransform().GetLeft(), 0.5 * (float)i))
+         across = across + StringFormat(" %d", (int)(100.0 * ground.GetSandHeightAt(pos)))
+      end
+      LogRetail(LOG_CATEGORY, "ACROSS %s, cm of sand along the edge, from 3.5 m right to 3.5 m left, bucket from -1.6 to 1.6:%s", name, across)
+      LogRetail(LOG_CATEGORY, "PROFILE %s, cm of sand every half metre from 2.5 m before the pile:%s | edge at %s m | total %s | pushed %s | ground change %s", name, text, FloatToString(V3DotProduct(V3Subtract(edge, pileAt), lineAhead)), FloatToString(VolumeInSquare(pileAt, 32)), FloatToString(pushedInTest), FloatToString(ground.GetHeightWithoutSandAt(pileAt) - groundBefore))
+   end
+
+   // Two full buckets over a truck: the first into an empty bed, the second when only 0.4 m3 still fit. Then the bucket is lifted with the rest in it, to drive away and pour beside the truck.
+   func RunTruckTest(now : float)
+      var time = now - stepStart
+      if bedTest == 0
+         load = capacity
+         Turn(arm, -TEST_SPEED, -70.0)
+         if Rad2Deg(dump.GetMotorCurrentTargetAngle()) > -50.0
+            Turn(dump, -TEST_SPEED, dumpLowest)
+         end
+         if !isOverBed
+            stepStart = now
+         elif time > 3.0 and bed != null
+            bed.SetVolume(0.0)
+            NextBedTest(now)
+         end
+      elif bedTest == 1 or bedTest == 3
+         // The bed's own engine code gets a second to follow.
+         if time < 1.0
+            bedBefore = bed.GetCurrentVolume()
+            poured = 0.0
+         else
+            Turn(dump, -TEST_SPEED, dumpLowest)
+         end
+         if time > 8.0
+            LogRetail(LOG_CATEGORY, "RESULT truck %d: bed %s before, %s after, of %s m3; bucket had %s, has %s", bedTest, FloatToString(bedBefore), FloatToString(bed.GetCurrentVolume()), FloatToString(bed.GetMaxVolume()), FloatToString(capacity), FloatToString(load))
+            NextBedTest(now)
+         end
+      elif bedTest == 2 or bedTest == 4
+         if Rad2Deg(dump.GetMotorCurrentTargetAngle()) < -50.0
+            Turn(dump, rotateSpeed, dumpLowest)
+         end
+         if time > 6.0 and bedTest == 4
+            NextBedTest(now)
+         elif time > 6.0
+            load = capacity
+            bed.SetVolume(bed.GetMaxVolume() - 0.4)
+            NextBedTest(now)
+         end
+      end
+   end
+
+   func NextBedTest(now : float)
+      bedTest = bedTest + 1
+      stepStart = now
+      LogRetail(LOG_CATEGORY, "truck test step %d", bedTest)
+   end
+
+   // The way a driver does it: the blade's own tilt stays, only the arm moves. In PUSH somebody drives forward.
+   func RunTest(now : float)
+      var time = now - stepStart
+      if step == BucketStep.NONE
+         if now - startTime > 5.0
+            NextStep(BucketStep.DIG, now)
+         end
+      elif step == BucketStep.DIG
+         if Rad2Deg(dump.GetCurrentAngle()) > -56.0
+            Turn(dump, -TEST_SPEED, -56.0)
+         end
+         Turn(arm, TEST_SPEED, -70.0)
+         if time > 7.0 and pileAt == null
+            pileAt = edge.Clone()
+            pileAt.Add(V3Scale(geom.GetTransform().GetForward(), 2.5))
+            groundBefore = ground.GetHeightWithoutSandAt(pileAt)
+            ground.SpawnSandAt(V2Create(pileAt.x, pileAt.z), testLowPile ? 0.5 : 1.1, testLowPile ? 1.8 : 2.2, 0.0, 0.0, false)
+         end
+         if time > 9.0
+            pileVolume = VolumeInSquare(pileAt, 32)
+            LogProfile("before pushing")
+            NextStep(BucketStep.PUSH, now)
+         end
+      elif step == BucketStep.PUSH
+         // Goes on 5 seconds after the dozer has started to drive, or after a minute without driving.
+         if V3Dist(edge, pileAt) > 2.45 and V3DotProduct(V3Subtract(edge, pileAt), lineAhead) < 0.0
+            if time > 60.0
+               NextStep(BucketStep.LIFT, now)
+            end
+            pushedAt = now
+         elif now - pushedAt > 5.0
+            LogProfile("after pushing")
+            NextStep(BucketStep.LIFT, now)
+         end
+      elif step == BucketStep.LIFT
+         // First only by turning the bucket, then the arm.
+         if time < 2.5
+            Turn(dump, rotateSpeed, dumpLowest)
+         else
+            Turn(arm, -TEST_SPEED, -65.0)
+            if Rad2Deg(dump.GetMotorCurrentTargetAngle()) > -56.0
+               Turn(dump, -TEST_SPEED, -56.0)
+            end
+         end
+         if time > 8.0
+            LogProfile("after grabbing")
+            NextStep(BucketStep.CARRY, now)
+         end
+      elif step == BucketStep.CARRY
+         if time > 10.0
+            poured = 0.0
+            NextStep(BucketStep.POUR, now)
+         end
+      elif step == BucketStep.POUR
+         if lift > 24.0
+            Turn(arm, TEST_SPEED, -70.0)
+         end
+         if time > 5.0
+            loadBefore = load
+            NextStep(BucketStep.LIFT_AGAIN, now)
+         end
+      elif step == BucketStep.LIFT_AGAIN
+         Turn(arm, -TEST_SPEED, -65.0)
+         if time > 4.0
+            LogRetail(LOG_CATEGORY, "RESULT 1 pile %s, poured %s, left in the bucket %s, after lifting from 24 degrees %s", FloatToString(pileVolume), FloatToString(poured), FloatToString(loadBefore), FloatToString(load))
+            NextStep(BucketStep.TIP, now)
+         end
+      elif step == BucketStep.TIP
+         // The arm stays up, only the bucket turns.
+         Turn(dump, -TEST_SPEED, dumpLowest)
+         if time > 9.0
+            LogRetail(LOG_CATEGORY, "RESULT tipping: poured %s, left %s, bucket joint at %s, sand on the ground %s", FloatToString(poured), FloatToString(load), FloatToString(Rad2Deg(dump.GetCurrentAngle())), FloatToString(VolumeInSquare(pileAt, 32)))
+            NextStep(BucketStep.TIP_BACK, now)
+         end
+      elif step == BucketStep.TIP_BACK
+         if Rad2Deg(dump.GetMotorCurrentTargetAngle()) < -56.0
+            Turn(dump, 28.6, dumpLowest)
+         end
+         if time > 5.0
+            NextStep(BucketStep.LOWER, now)
+         end
+      elif step == BucketStep.LOWER
+         // Stops half a metre above the ground, inside the pile.
+         if EdgeHeight() > 0.5
+            Turn(arm, TEST_SPEED, -70.0)
+         end
+         if time > 5.0
+            loadBefore = load
+            NextStep(BucketStep.GRAB_AGAIN, now)
+         end
+      elif step == BucketStep.GRAB_AGAIN
+         // Only by turning the bucket.
+         Turn(dump, rotateSpeed, dumpLowest)
+         if time > 5.0
+            LogRetail(LOG_CATEGORY, "RESULT 2 without driving on: load %s before, %s after lifting from the ground, sand on the ground %s, ground change %s", FloatToString(loadBefore), FloatToString(load), FloatToString(VolumeInSquare(pileAt, 32)), FloatToString(ground.GetHeightWithoutSandAt(pileAt) - groundBefore))
+            NextStep(BucketStep.DONE, now)
+         end
+      end
+   end
+end
