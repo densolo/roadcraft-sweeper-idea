@@ -1,5 +1,8 @@
 # Ideas for RoadCraft: a road sweeper, a sand loader and a crew bus
 
+> **Archived.** This project has moved to **https://github.com/densolo/roadcraft-scripted-mods**.
+> The files here stay as they were on 2026-12-25 and are no longer updated.
+
 ![Road sweeper on the test map, with sand piles and the crew bus behind it](media/sweeper_and_bus.webp)
 
 Example scripts for three vehicle ideas, tested in the RoadCraft Mod Editor:
